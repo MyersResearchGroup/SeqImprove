@@ -1,4 +1,4 @@
-import { ActionIcon, Box, Group, ScrollArea, TextInput, Tooltip } from '@mantine/core'
+import { ActionIcon, Box, Group, ScrollArea, Text, TextInput, Tooltip } from '@mantine/core'
 import { getHotkeyHandler } from '@mantine/hooks'
 import React, { useState } from 'react'
 import { FaPlus, FaTimes } from 'react-icons/fa'
@@ -78,7 +78,8 @@ export default function References() {
 function SourceItem({ source, onRemove }) {
     const { predicate, value } = source
     const isPubMed = predicate == SourcePredicates.PubMedId
-    const href = isPubMed ? `https://pubmed.ncbi.nlm.nih.gov/${value}/` : value
+    // a loaded file can hold any scheme here (javascript:, file:), so only http(s) gets a link
+    const href = isPubMed ? `https://pubmed.ncbi.nlm.nih.gov/${value}/` : httpUrl(value)
     const displayText = isPubMed
         ? `PubMed: ${value}`
         : value.startsWith('https://doi.org/') ? value.replace('https://doi.org/', 'DOI: ') : value
@@ -95,9 +96,9 @@ function SourceItem({ source, onRemove }) {
             }
         })}>
             <Box sx={{ flexGrow: 1 }}>
-                <TextLink href={href} color="blue" size="sm">
-                    {displayText}
-                </TextLink>
+                {href
+                    ? <TextLink href={href} color="blue" size="sm">{displayText}</TextLink>
+                    : <Text size="sm">{displayText}</Text>}
             </Box>
             <Tooltip label="Remove source" withArrow position="left">
                 <ActionIcon 
@@ -111,6 +112,13 @@ function SourceItem({ source, onRemove }) {
             </Tooltip>
         </Group>
     )
+}
+
+function httpUrl(value) {
+    try {
+        const { protocol } = new URL(value)
+        if (protocol == "http:" || protocol == "https:") return value
+    } catch {}
 }
 
 // rows are rebuilt on every read, so compare what they hold
