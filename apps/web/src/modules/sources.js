@@ -11,8 +11,9 @@ export const SourcePredicates = {
 
 /**
  * Reads a typed source: digits are a PubMed ID; a DOI (bare, "doi:" or a doi.org link,
- * any registrant) becomes https://doi.org/<doi>; any other http(s) link is kept. Characters a URI
- * can't hold (SICI DOIs have <, >, ;) are percent-encoded so the export loads again.
+ * any registrant) becomes https://doi.org/<doi>; any other http(s) link without a login or an
+ * IPv6 host is kept. Characters a URI can't hold (SICI DOIs have <, >, ;) are percent-encoded
+ * so the export loads again.
  *
  * @param {string} text
  * @return {{ predicate: string, value: string } | null} null when it's none of those
@@ -28,7 +29,10 @@ export function parseSource(text) {
 
     try {
         const url = new URL(input)
-        if (/^https?:$/.test(url.protocol) && !/^(dx\.|www\.)?doi\.org$/i.test(url.hostname) && !/\s/.test(input))
+        // a login or an IPv6 host ([...], which the loader refuses in a URI) is turned down
+        // rather than dropped or encoded, either of which would make it a different link
+        if (/^https?:$/.test(url.protocol) && !/^(dx\.|www\.)?doi\.org$/i.test(url.hostname) && !/\s/.test(input)
+            && !url.username && !url.password && !url.hostname.startsWith("["))
             return {
                 predicate: SourcePredicates.WasDerivedFrom,
                 value: `${url.protocol}//${url.host}${encodeUnsafe(url.pathname + url.search + url.hash)}`,
