@@ -1,8 +1,9 @@
 import { set } from "lodash"
-import { Graph, S2ComponentDefinition, S2ComponentInstance, SBOL2GraphView } from "sbolgraph"
+import { Graph, node, S2ComponentDefinition, S2ComponentInstance, SBOL2GraphView } from "sbolgraph"
 import { TextBuffer } from "text-ranger"
 import { mutateDocument, useAsyncLoader, useStore } from "./store"
 import { HOMESPACE } from "./homespace"
+import { SourcePredicates } from "./sources"
 
 const Prefix = `${HOMESPACE}/`
 
@@ -10,7 +11,9 @@ const Predicates = {
     RichDescription: `${Prefix}richDescription`,
     TargetOrganism: `${Prefix}targetOrganism`,
     Protein: `${Prefix}protein`,
-    Reference: `${Prefix}reference`,
+    Reference: SourcePredicates.Reference,
+    PubMedId: SourcePredicates.PubMedId,
+    WasDerivedFrom: SourcePredicates.WasDerivedFrom,
 }
 
 
@@ -48,11 +51,6 @@ Object.defineProperties(S2ComponentDefinition.prototype, {
     title: {
         get() { return this.getStringProperty("http://purl.org/dc/terms/title") },
         set(value) { this.setStringProperty("http://purl.org/dc/terms/title", value) },
-    },
-
-    source: {
-        get() { return this.getStringProperty("http://www.w3.org/ns/prov#wasDerivedFrom") },
-        set(value) { this.setStringProperty("http://www.w3.org/ns/prov#wasDerivedFrom", value) },
     },
 
     // role: {
@@ -106,20 +104,35 @@ Object.defineProperties(S2ComponentDefinition.prototype, {
         }
     },
 
+    // Sources: a PubMed ID is an OBI_0001617 literal, a DOI or URL is prov:wasDerivedFrom.
+    // references are the seqimprove:reference entries older files carry; they still show
+    // and can be removed, but nothing new is written there
+    pubMedIds: {
+        get() { return this.getStringProperties(Predicates.PubMedId) },
+    },
+    derivedFrom: {
+        get() { return this.getUriProperties(Predicates.WasDerivedFrom) },
+    },
     references: {
         get() { return this.getUriProperties(Predicates.Reference) },
     },
-    addReference: {
+    addSource: {
         get() {
-            return (function addReference(uri) {
-                this.insertUriProperty(Predicates.Reference, uri)
+            return (function addSource({ predicate, value }) {
+                if (predicate == Predicates.PubMedId)
+                    this.insertProperty(predicate, node.createStringNode(value))
+                else
+                    this.insertUriProperty(predicate, value)
             }).bind(this)
         }
     },
-    removeReference: {
+    removeSource: {
         get() {
-            return (function removeReference(uri) {
-                this.graph.removeMatches(this.subject, Predicates.Reference, uri)
+            // matched by value so a wasDerivedFrom written as a literal goes too
+            return (function removeSource({ predicate, value }) {
+                this.getProperties(predicate)
+                    .filter(object => object.value == value)
+                    .forEach(object => this.graph.removeMatches(this.subject, predicate, object))
             }).bind(this)
         }
     },

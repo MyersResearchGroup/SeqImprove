@@ -3,6 +3,7 @@ import { getHotkeyHandler } from '@mantine/hooks'
 import React, { useState } from 'react'
 import { FaPlus, FaTimes } from 'react-icons/fa'
 import shallow from 'zustand/shallow'
+import { checkSource, SourcePredicates } from '../modules/sources'
 import { useStore } from '../modules/store'
 import FormSection from './FormSection'
 import TextLink from './TextLink'
@@ -10,91 +11,60 @@ import TextLink from './TextLink'
 export default function References() {
 
     // store state
+    const pubMedIds = useStore(s => s.document.root.pubMedIds, shallow)
+    const derivedFrom = useStore(s => s.document.root.derivedFrom, shallow)
     const referenceUris = useStore(s => s.document.root.references, shallow)
-    const addReference = useStore(s => s.addReference)
-    const removeReference = useStore(s => s.removeReference)
+    const addSource = useStore(s => s.addSource)
+    const removeSource = useStore(s => s.removeSource)
+
+    const sources = [
+        ...pubMedIds.map(value => ({ predicate: SourcePredicates.PubMedId, value })),
+        ...derivedFrom.map(value => ({ predicate: SourcePredicates.WasDerivedFrom, value })),
+        ...referenceUris.map(value => ({ predicate: SourcePredicates.Reference, value })),
+    ]
 
     // controlled text input state
     const [textInput, setTextInput] = useState("")
     const [error, setError] = useState(false)
 
-    // validation - check if it's a valid DOI or URL
-    const validate = (input) => {
-        const trimmed = input.trim()
-        if (!trimmed) return "Please enter a DOI or URL"
-        
-        // check if it's a DOI (starts with 10. and contains a slash)
-        const doiRegex = /^10\.\d{4,}\/[^\s]+$/
-        if (doiRegex.test(trimmed)) return null
-        
-        // check if it's a URL
-        try {
-            new URL(trimmed)
-            return null
-        } catch {
-            // not a valid URL
-        }
-        
-        // check if it looks like a DOI without the 10. prefix
-        if (trimmed.includes('/') && !trimmed.includes(' ')) {
-            return "DOI should start with '10.' (e.g., 10.1038/nature10212)"
-        }
-        
-        return "Please enter a valid DOI (e.g., 10.1038/nature10212) or URL"
-    }
-
     // submit handler
     const handleSubmit = () => {
-        const validationError = validate(textInput)
-        if (validationError) {
-            setError(validationError)
+        const { source, error } = checkSource(textInput, sources)
+        if (error) {
+            setError(error)
             return
         }
 
-        // normalize DOI to URL format
-        let uri = textInput.trim()
-        const doiRegex = /^10\.\d{4,}\/[^\s]+$/
-        if (doiRegex.test(uri)) {
-            uri = `https://doi.org/${uri}`
-        }
-
-        // check for duplicates
-        if (referenceUris && referenceUris.includes(uri)) {
-            setError("This reference has already been added")
-            return
-        }
-
-        // add the reference
-        addReference(uri)
+        addSource(source)
         setTextInput("")
         setError(false)
     }
 
     return (
-        <FormSection title="References">
-            {/* Display added references */}
-            {referenceUris && referenceUris.length > 0 && (
+        <FormSection title="Sources">
+            {/* Display added sources */}
+            {sources.length > 0 && (
                 <ScrollArea styles={scrollAreaStyles}>
                     <Box sx={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
-                        {referenceUris.map(uri => (
-                            <ReferenceItem 
-                                key={uri} 
-                                uri={uri} 
-                                onRemove={() => removeReference(uri)} 
+                        {sources.map(source => (
+                            <SourceItem
+                                key={source.predicate + source.value}
+                                source={source}
+                                onRemove={() => removeSource(source)}
                             />
                         ))}
                     </Box>
                 </ScrollArea>
             )}
             
-            {/* Input for adding new references */}
+            {/* Input for adding new sources */}
             <TextInput
                 value={textInput}
                 onChange={event => {
                     setTextInput(event.currentTarget.value)
                     if (error) setError(false)
                 }}
-                placeholder="Enter a DOI (e.g., 10.1038/nature10212) or URL"
+                placeholder="Enter a PubMed ID, DOI or URL"
                 rightSection={<ActionIcon onClick={handleSubmit}>
                     <FaPlus />
                 </ActionIcon>}
@@ -112,13 +82,15 @@ export default function References() {
 }
 
 /**
- * Component for displaying a single reference
+ * Component for displaying a single source
  */
-function ReferenceItem({ uri, onRemove }) {
-    // extract DOI or display URI as-is
-    const displayText = uri.startsWith('https://doi.org/') 
-        ? uri.replace('https://doi.org/', 'DOI: ')
-        : uri
+function SourceItem({ source, onRemove }) {
+    const { predicate, value } = source
+    const isPubMed = predicate == SourcePredicates.PubMedId
+    const href = isPubMed ? `https://pubmed.ncbi.nlm.nih.gov/${value}/` : value
+    const displayText = isPubMed
+        ? `PubMed: ${value}`
+        : value.startsWith('https://doi.org/') ? value.replace('https://doi.org/', 'DOI: ') : value
 
     return (
         <Group noWrap spacing="xs" sx={theme => ({
@@ -132,11 +104,11 @@ function ReferenceItem({ uri, onRemove }) {
             }
         })}>
             <Box sx={{ flexGrow: 1 }}>
-                <TextLink href={uri} color="blue" size="sm">
+                <TextLink href={href} color="blue" size="sm">
                     {displayText}
                 </TextLink>
             </Box>
-            <Tooltip label="Remove reference" withArrow position="left">
+            <Tooltip label="Remove source" withArrow position="left">
                 <ActionIcon 
                     color="red" 
                     size="sm" 
