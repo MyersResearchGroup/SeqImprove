@@ -3,7 +3,7 @@ import { Graph, node, S2ComponentDefinition, S2ComponentInstance, SBOL2GraphView
 import { TextBuffer } from "text-ranger"
 import { mutateDocument, useAsyncLoader, useStore } from "./store"
 import { HOMESPACE } from "./homespace"
-import { SourcePredicates } from "./sources"
+import { isSourceObject, SourcePredicates } from "./sources"
 
 const Prefix = `${HOMESPACE}/`
 
@@ -105,16 +105,20 @@ Object.defineProperties(S2ComponentDefinition.prototype, {
     },
 
     // Sources: a PubMed ID is an OBI_0001617 literal, a DOI or URL is prov:wasDerivedFrom.
-    // references are the seqimprove:reference entries older files carry; they still show
-    // and can be removed, but nothing new is written there
-    pubMedIds: {
-        get() { return this.getStringProperties(Predicates.PubMedId) },
+    // seqimprove:reference entries are what older files carry; they still show and can be
+    // removed, but nothing new is written there. literal marks how a row's object is stored
+    sources: {
+        get() {
+            return [Predicates.PubMedId, Predicates.WasDerivedFrom, Predicates.Reference].flatMap(predicate =>
+                this.getProperties(predicate).map(object => ({
+                    predicate,
+                    value: object.value,
+                    literal: object.termType == "Literal",
+                })))
+        },
     },
     derivedFrom: {
         get() { return this.getUriProperties(Predicates.WasDerivedFrom) },
-    },
-    references: {
-        get() { return this.getUriProperties(Predicates.Reference) },
     },
     addSource: {
         get() {
@@ -128,11 +132,10 @@ Object.defineProperties(S2ComponentDefinition.prototype, {
     },
     removeSource: {
         get() {
-            // matched by value so a wasDerivedFrom written as a literal goes too
-            return (function removeSource({ predicate, value }) {
-                this.getProperties(predicate)
-                    .filter(object => object.value == value)
-                    .forEach(object => this.graph.removeMatches(this.subject, predicate, object))
+            return (function removeSource(source) {
+                this.getProperties(source.predicate)
+                    .filter(object => isSourceObject(object, source))
+                    .forEach(object => this.graph.removeMatches(this.subject, source.predicate, object))
             }).bind(this)
         }
     },

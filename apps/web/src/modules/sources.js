@@ -11,7 +11,8 @@ export const SourcePredicates = {
 
 /**
  * Reads a typed source: digits are a PubMed ID; a DOI (bare, "doi:" or a doi.org link,
- * any registrant) becomes https://doi.org/<doi>; any other http(s) link is kept as typed.
+ * any registrant) becomes https://doi.org/<doi>; any other http(s) link is kept. Characters a URI
+ * can't hold (SICI DOIs have <, >, ;) are percent-encoded so the export loads again.
  *
  * @param {string} text
  * @return {{ predicate: string, value: string } | null} null when it's none of those
@@ -23,14 +24,34 @@ export function parseSource(text) {
 
     const doi = input.match(/^(?:doi:\s*|https?:\/\/(?:dx\.|www\.)?doi\.org\/)?(10\.\d{4,9}(?:\.\d+)*\/\S+)$/i)
     if (doi)
-        return { predicate: SourcePredicates.WasDerivedFrom, value: `https://doi.org/${doi[1]}` }
+        return { predicate: SourcePredicates.WasDerivedFrom, value: `https://doi.org/${encodeUnsafe(doi[1], /[#?]/)}` }
 
     try {
         const url = new URL(input)
         if (/^https?:$/.test(url.protocol) && !/^(dx\.|www\.)?doi\.org$/i.test(url.hostname) && !/\s/.test(input))
-            return { predicate: SourcePredicates.WasDerivedFrom, value: input }
+            return {
+                predicate: SourcePredicates.WasDerivedFrom,
+                value: `${url.protocol}//${url.host}${encodeUnsafe(url.pathname + url.search + url.hash)}`,
+            }
     } catch { }
     return null
+}
+
+// percent-encodes what the SBOL loader refuses in a URI ("Invalid URI"), plus any extra
+// characters that would otherwise start a query or fragment
+function encodeUnsafe(text, extra) {
+    return [...text].map(c => /[<>"{}|\\^`\[\]\s]/.test(c) || extra?.test(c) ? encodeURIComponent(c) : c).join("")
+}
+
+/**
+ * Whether an RDF object is the one a Sources row stands for. An older file can hold the same
+ * link as both a URI and a literal, so the term kind has to match as well as the value.
+ *
+ * @param {{ termType: string, value: string }} object
+ * @param {{ value: string, literal?: boolean }} source
+ */
+export function isSourceObject(object, source) {
+    return object.value == source.value && (object.termType == "Literal") == !!source.literal
 }
 
 /**

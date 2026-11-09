@@ -2,7 +2,6 @@ import { ActionIcon, Box, Group, ScrollArea, TextInput, Tooltip } from '@mantine
 import { getHotkeyHandler } from '@mantine/hooks'
 import React, { useState } from 'react'
 import { FaPlus, FaTimes } from 'react-icons/fa'
-import shallow from 'zustand/shallow'
 import { checkSource, SourcePredicates } from '../modules/sources'
 import { useStore } from '../modules/store'
 import FormSection from './FormSection'
@@ -11,17 +10,9 @@ import TextLink from './TextLink'
 export default function References() {
 
     // store state
-    const pubMedIds = useStore(s => s.document.root.pubMedIds, shallow)
-    const derivedFrom = useStore(s => s.document.root.derivedFrom, shallow)
-    const referenceUris = useStore(s => s.document.root.references, shallow)
+    const sources = useStore(s => s.document.root.sources, sameSources)
     const addSource = useStore(s => s.addSource)
     const removeSource = useStore(s => s.removeSource)
-
-    const sources = [
-        ...pubMedIds.map(value => ({ predicate: SourcePredicates.PubMedId, value })),
-        ...derivedFrom.map(value => ({ predicate: SourcePredicates.WasDerivedFrom, value })),
-        ...referenceUris.map(value => ({ predicate: SourcePredicates.Reference, value })),
-    ]
 
     // controlled text input state
     const [textInput, setTextInput] = useState("")
@@ -48,7 +39,7 @@ export default function References() {
                     <Box sx={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 16 }}>
                         {sources.map(source => (
                             <SourceItem
-                                key={source.predicate + source.value}
+                                key={source.predicate + source.literal + source.value}
                                 source={source}
                                 onRemove={() => removeSource(source)}
                             />
@@ -120,6 +111,12 @@ function SourceItem({ source, onRemove }) {
             </Tooltip>
         </Group>
     )
+}
+
+// rows are rebuilt on every read, so compare what they hold
+function sameSources(a, b) {
+    return a.length == b.length && a.every((s, i) =>
+        s.predicate == b[i].predicate && s.value == b[i].value && s.literal == b[i].literal)
 }
 
 const scrollAreaStyles = theme => ({
