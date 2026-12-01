@@ -10,22 +10,25 @@ export const SourcePredicates = {
 }
 
 /**
- * Reads a typed source: digits are a PubMed ID; a DOI (bare, "doi:" or a doi.org link,
- * any registrant) becomes https://doi.org/<doi>; any other http(s) link without a login or an
- * IPv6 host is kept. Characters a URI can't hold (SICI DOIs have <, >, ;) are percent-encoded
- * so the export loads again.
+ * Reads a typed source: digits, "PMID: <n>" or a PubMed link is a PubMed ID (leading zeros
+ * dropped); a DOI (bare, "doi:" or a doi.org link with or without the scheme, any registrant)
+ * becomes https://doi.org/<doi>; any other http(s) link without a login or an IPv6 host is
+ * kept. Characters a URI can't hold (SICI DOIs have <, >, ;) are percent-encoded so the export
+ * loads again.
  *
  * @param {string} text
  * @return {{ predicate: string, value: string } | null} null when it's none of those
  */
 export function parseSource(text) {
     const input = text.trim()
-    if (/^\d+$/.test(input))
-        return { predicate: SourcePredicates.PubMedId, value: input }
+    const pubMed = input.match(/^(?:pmid:?\s*)?0*(\d+)$/i)
+        ?? input.match(/^(?:https?:\/\/)?(?:pubmed\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov\/pubmed)\/0*(\d+)\/?(?:[?#]\S*)?$/i)
+    if (pubMed)
+        return { predicate: SourcePredicates.PubMedId, value: pubMed[1] }
 
-    const doi = input.match(/^(?:doi:\s*|https?:\/\/(?:dx\.|www\.)?doi\.org\/)?(10\.\d{4,9}(?:\.\d+)*\/\S+)$/i)
+    const doi = parseDOI(input)
     if (doi)
-        return { predicate: SourcePredicates.WasDerivedFrom, value: `https://doi.org/${encodeUnsafe(doi[1], /[#?]/)}` }
+        return { predicate: SourcePredicates.WasDerivedFrom, value: `https://doi.org/${encodeUnsafe(doi, /[#?]/)}` }
 
     try {
         const url = new URL(input)
@@ -39,6 +42,23 @@ export function parseSource(text) {
             }
     } catch { }
     return null
+}
+
+// the DOI in a bare DOI, "doi:" or doi.org link, without a sentence's trailing punctuation or
+// (for a link) its ?query/#fragment, which are the link's and not the DOI's
+function parseDOI(input) {
+    const match = input.match(/^(doi:\s*|(?:https?:\/\/)?(?:dx\.|www\.)?doi\.org\/)?(10\.\d{4,9}(?:\.\d+)*\/\S+)$/i)
+    if (!match) return null
+    let doi = /doi\.org\/$/i.test(match[1] ?? "") ? match[2].replace(/[?#].*$/, "") : match[2]
+    doi = doi.replace(/[.,;:!?'"]+$/, "")
+    // a closing bracket is the sentence's unless the DOI opened one
+    while (/[)\]]$/.test(doi) && count(doi, ")]") > count(doi, "(["))
+        doi = doi.slice(0, -1).replace(/[.,;:!?'"]+$/, "")
+    return /^10\.\d{4,9}(?:\.\d+)*\/./.test(doi) ? doi : null
+}
+
+function count(text, chars) {
+    return [...text].filter(c => chars.includes(c)).length
 }
 
 // percent-encodes what the SBOL loader refuses in a URI ("Invalid URI"), plus any extra
@@ -68,11 +88,24 @@ export function isSourceObject(object, source) {
 export function checkSource(text, sources) {
     const source = parseSource(text)
     if (!source)
-        return { error: "Not a PubMed ID (digits only), DOI (e.g., 10.1038/nature10212) or http(s) URL" }
+        return { error: "Not a PubMed ID (e.g., 28966186), DOI (e.g., 10.1038/nature10212) or http(s) URL" }
 
-    // a duplicate includes an older file's reference to the same link
-    if (sources.some(s => s.value == source.value))
+    // a duplicate includes an older file's reference to the same link, and the same paper
+    // written another way (a PubMed link for a listed ID, a DOI in other case or form)
+    const key = sourceKey(source)
+    if (sources.some(s => sourceKey(s) == key))
         return { error: "This source has already been added" }
 
     return { source }
+}
+
+// what a source points at: a listed value is read the way a typed one is, so
+// http://dx.doi.org/10.1038/X, doi:10.1038/x and 10.1038/x are one DOI, and a PubMed
+// link, "PMID: 0123" and 123 are one PubMed ID. Anything unreadable is its own value
+function sourceKey({ value }) {
+    const source = parseSource(value)
+    if (!source) return value
+    if (source.predicate == SourcePredicates.PubMedId) return `pmid:${source.value}`
+    if (source.value.startsWith("https://doi.org/")) return `doi:${source.value.slice(16).toLowerCase()}`
+    return source.value
 }
