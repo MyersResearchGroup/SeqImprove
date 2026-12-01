@@ -1,6 +1,7 @@
 import { showNotificationSuccess, showServerErrorNotification } from "./util";
 import { Graph, SBOL2GraphView } from "sbolgraph";
 import { useStore } from "./store";
+import { getRootComponentDefinition } from "./sbol";
 
 export async function bootAPIserver() {
   try {
@@ -340,7 +341,7 @@ export async function fetchAnnotateSequence({
 
         // concatenate new annotations to result
         annotations = annotations.concat(
-          annDoc.rootComponentDefinitions[0].sequenceAnnotations
+          getRootComponentDefinition(annDoc).sequenceAnnotations
             // This run's output is exactly the Component-backed annotations in
             // the returned document: the server ran clean_target_document, which
             // deleted the previous run's before annotating.
@@ -355,6 +356,9 @@ export async function fetchAnnotateSequence({
             // they must not be re-added here. Excluding them also keeps
             // `sa.component.definition` below from dereferencing undefined.
             .filter((sa) => sa.component)
+            // An annotation without a Range has no coordinates to highlight
+            // (rangeMin/rangeMax would be meaningless).
+            .filter((sa) => sa.rangeLocations.length > 0)
             // just return the info we need
             .map((sa) => ({
               name: sa.displayName,

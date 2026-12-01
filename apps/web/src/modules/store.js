@@ -2,7 +2,7 @@ import _, { remove } from "lodash"
 import create from "zustand"
 import produce from "immer"
 import { getSearchParams, showErrorNotification } from "./util"
-import { addSequenceAnnotation, addTextAnnotation, createSBOLDocument, getExistingSequenceAnnotations, hasSequenceAnnotation, hasTextAnnotation, parseTextAnnotations, removeAnnotationWithDefinition, removeDuplicateComponentAnnotation, removeSequenceAnnotation, removeTextAnnotation, isfromSynBioHub } from "./sbol"
+import { addSequenceAnnotation, addTextAnnotation, createSBOLDocument, getExistingSequenceAnnotations, hasSequenceAnnotation, hasTextAnnotation, parseTextAnnotations, removeAnnotationWithDefinition, removeDuplicateComponentAnnotation, removeSequenceAnnotation, removeTextAnnotation, isfromSynBioHub, NoComponentDefinitionError } from "./sbol"
 import { fetchAnnotateSequence, fetchAnnotateText, fetchSBOL, cleanSBOL, deleteLibrary } from "./api"
 import { forgetLibrary } from "./savedLibraries"
 import { Graph, SBOL2GraphView } from "sbolgraph"
@@ -127,7 +127,18 @@ export const useStore = create((set, get) => ({
             });
         } catch (err) {
             console.log(`${fileType} loading error:`, err)
-            
+
+            // A valid SBOL file with nothing to curate: say so instead of
+            // claiming the file is malformed.
+            if (err instanceof NoComponentDefinitionError) {
+                showErrorNotification("No Part Found", [
+                    "The file is valid SBOL, but it contains no ComponentDefinition (part) to curate.",
+                    "• SeqImprove needs at least one ComponentDefinition, ideally with a sequence",
+                    "• If exported from SBOLCanvas, add a part to the design before exporting"
+                ]);
+                return;
+            }
+
             // print detailed error messages with instructions & things to verify - specified for each file type.
             switch(fileType){
                 case FILE_TYPES.GENBANK:
