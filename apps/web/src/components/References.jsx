@@ -78,8 +78,11 @@ export default function References() {
 function SourceItem({ source, onRemove }) {
     const { predicate, value } = source
     const isPubMed = predicate == SourcePredicates.PubMedId
-    // a loaded file can hold any scheme here (javascript:, file:), so only http(s) gets a link
-    const href = isPubMed ? `https://pubmed.ncbi.nlm.nih.gov/${value}/` : httpUrl(value)
+    // a loaded file can hold any scheme here (javascript:, file:), so only http(s) gets a link,
+    // and a PubMed ID only links when it's a number PubMed can open
+    const href = isPubMed
+        ? /^\d+$/.test(value) ? `https://pubmed.ncbi.nlm.nih.gov/${value}/` : undefined
+        : httpUrl(value)
     const displayText = isPubMed
         ? `PubMed: ${value}`
         : value.startsWith('https://doi.org/') ? value.replace('https://doi.org/', 'DOI: ') : value
