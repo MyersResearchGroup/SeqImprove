@@ -2,7 +2,7 @@ import { ActionIcon, Box, Group, ScrollArea, Text, TextInput, Tooltip } from '@m
 import { getHotkeyHandler } from '@mantine/hooks'
 import React, { useState } from 'react'
 import { FaPlus, FaTimes } from 'react-icons/fa'
-import { checkSource, httpUrl, SourcePredicates } from '../modules/sources'
+import { checkSource, httpUrl, pubMedId, SourcePredicates } from '../modules/sources'
 import { useStore } from '../modules/store'
 import FormSection from './FormSection'
 import TextLink from './TextLink'
@@ -79,9 +79,10 @@ function SourceItem({ source, onRemove }) {
     const { predicate, value } = source
     const isPubMed = predicate == SourcePredicates.PubMedId
     // a loaded file can hold any scheme here (javascript:, file:), so only http(s) gets a link,
-    // and a PubMed ID only links when it's a number PubMed can open
+    // and a PubMed ID only links when it's a number PubMed can open (0012345 opens as 12345)
+    const pmid = isPubMed ? pubMedId(value) : null
     const href = isPubMed
-        ? /^\d+$/.test(value) ? `https://pubmed.ncbi.nlm.nih.gov/${value}/` : undefined
+        ? pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : undefined
         : httpUrl(value) ? value : undefined
     const displayText = isPubMed
         ? `PubMed: ${value}`

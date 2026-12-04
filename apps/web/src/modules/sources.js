@@ -27,7 +27,7 @@ export function parseSource(text) {
         ?? input.match(/^(?:https?:\/\/)?(?:pubmed\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov\/pubmed)\/(\d+)\/?(?:[?#]\S*)?$/i)
     if (pubMed) {
         // refused here, so an all-zero PubMed link isn't kept as a plain link either
-        const id = pubMed[1].replace(/^0+/, "")
+        const id = pubMedId(pubMed[1])
         return id ? { predicate: SourcePredicates.PubMedId, value: id } : null
     }
 
@@ -45,6 +45,18 @@ export function parseSource(text) {
             value: `${url.protocol}//${url.host}${encodeUnsafe(url.pathname + url.search + url.hash)}`,
         }
     return null
+}
+
+/**
+ * The PubMed ID in a value, the way PubMed opens it: its digits with the leading zeros dropped.
+ * Null when it isn't all digits or is all zeros (0, 000), which PubMed can't open. The one
+ * check for both a typed ID and one loaded from a file.
+ *
+ * @param {string} text
+ * @return {string | null}
+ */
+export function pubMedId(text) {
+    return /^\d+$/.test(text) ? text.replace(/^0+/, "") || null : null
 }
 
 /**
