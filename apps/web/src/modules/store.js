@@ -556,15 +556,15 @@ export const useStore = create((set, get) => ({
         })
     },
 
-    // References
-    addReference: uri => {
+    // Sources
+    addSource: source => {
         mutateDocument(set, state => {
-            state.document.root.addReference(uri)
+            state.document.root.addSource(source)
         })
     },
-    removeReference: uri => {
+    removeSource: source => {
         mutateDocument(set, state => {
-            state.document.root.removeReference(uri)
+            state.document.root.removeSource(source)
         })
     },
 
