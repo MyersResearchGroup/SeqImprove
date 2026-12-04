@@ -104,10 +104,7 @@ Object.defineProperties(S2ComponentDefinition.prototype, {
         }
     },
 
-    // Sources: a PubMed ID is an OBI_0001617 literal, a DOI or URL is prov:wasDerivedFrom.
-    // seqimprove:reference entries are what older files carry; they still show and can be
-    // removed, but nothing new is written there. literal marks how a row's object is stored.
-    // The old Source field could save an empty wasDerivedFrom literal, which isn't a source
+    // PubMed IDs are OBI_0001617 literals, DOIs and URLs are prov:wasDerivedFrom
     sources: {
         get() {
             return [Predicates.PubMedId, Predicates.WasDerivedFrom, Predicates.Reference].flatMap(predicate =>

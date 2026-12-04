@@ -78,8 +78,7 @@ export default function References() {
 function SourceItem({ source, onRemove }) {
     const { predicate, value } = source
     const isPubMed = predicate == SourcePredicates.PubMedId
-    // a loaded file can hold any scheme here (javascript:, file:), so only http(s) gets a link,
-    // and a PubMed ID only links when it's a number PubMed can open (0012345 opens as 12345)
+    // a loaded file can hold any scheme, so only http(s) and valid PubMed IDs get a link
     const pmid = isPubMed ? pubMedId(value) : null
     const href = isPubMed
         ? pmid ? `https://pubmed.ncbi.nlm.nih.gov/${pmid}/` : undefined
@@ -118,8 +117,7 @@ function SourceItem({ source, onRemove }) {
     )
 }
 
-// a DOI is stored percent-encoded where a URI can't hold it (a SICI DOI's <, >, ;), so it's
-// shown the way it was typed; a value that won't decode is shown as stored
+// show a percent-encoded DOI the way it was typed
 function decodeForDisplay(text) {
     try {
         return decodeURIComponent(text)
@@ -128,7 +126,7 @@ function decodeForDisplay(text) {
     }
 }
 
-// rows are rebuilt on every read, so compare what they hold
+// rows are rebuilt on every read, so compare by content
 function sameSources(a, b) {
     return a.length == b.length && a.every((s, i) =>
         s.predicate == b[i].predicate && s.value == b[i].value && s.literal == b[i].literal)

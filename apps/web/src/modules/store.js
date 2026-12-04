@@ -556,7 +556,7 @@ export const useStore = create((set, get) => ({
         })
     },
 
-    // Sources, each a { predicate, value } from parseSource
+    // Sources
     addSource: source => {
         mutateDocument(set, state => {
             state.document.root.addSource(source)
