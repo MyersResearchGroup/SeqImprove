@@ -32,18 +32,32 @@ export function parseSource(text) {
     if (doi)
         return { predicate: SourcePredicates.WasDerivedFrom, value: `https://doi.org/${encodeUnsafe(doi, /[#?]/)}` }
 
-    try {
-        const url = new URL(/^www\./i.test(input) ? `https://${input}` : input)
-        // a login or an IPv6 host ([...], which the loader refuses in a URI) is turned down
-        // rather than dropped or encoded, either of which would make it a different link
-        if (/^https?:$/.test(url.protocol) && !/^(dx\.|www\.)?doi\.org$/i.test(url.hostname) && !/\s/.test(input)
-            && !url.username && !url.password && !url.hostname.startsWith("["))
-            return {
-                predicate: SourcePredicates.WasDerivedFrom,
-                value: `${url.protocol}//${url.host}${encodeUnsafe(url.pathname + url.search + url.hash)}`,
-            }
-    } catch { }
+    const url = httpUrl(/^www\./i.test(input) ? `https://${input}` : input)
+    // a login or an IPv6 host ([...], which the loader refuses in a URI) is turned down
+    // rather than dropped or encoded, either of which would make it a different link
+    if (url && !/^(dx\.|www\.)?doi\.org$/i.test(url.hostname) && !/\s/.test(input)
+        && !url.username && !url.password && !url.hostname.startsWith("["))
+        return {
+            predicate: SourcePredicates.WasDerivedFrom,
+            value: `${url.protocol}//${url.host}${encodeUnsafe(url.pathname + url.search + url.hash)}`,
+        }
     return null
+}
+
+/**
+ * The text as a URL when it's an http(s) link, otherwise null. The one check for whether a
+ * source may be a link: a loaded file can hold any scheme there (javascript:, file:).
+ *
+ * @param {string} text
+ * @return {URL | null}
+ */
+export function httpUrl(text) {
+    try {
+        const url = new URL(text)
+        return /^https?:$/.test(url.protocol) ? url : null
+    } catch {
+        return null
+    }
 }
 
 // the DOI in a bare DOI, "doi:" or doi.org link, without a sentence's trailing punctuation or

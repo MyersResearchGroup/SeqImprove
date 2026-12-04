@@ -2,7 +2,7 @@ import { ActionIcon, Box, Group, ScrollArea, Text, TextInput, Tooltip } from '@m
 import { getHotkeyHandler } from '@mantine/hooks'
 import React, { useState } from 'react'
 import { FaPlus, FaTimes } from 'react-icons/fa'
-import { checkSource, SourcePredicates } from '../modules/sources'
+import { checkSource, httpUrl, SourcePredicates } from '../modules/sources'
 import { useStore } from '../modules/store'
 import FormSection from './FormSection'
 import TextLink from './TextLink'
@@ -82,7 +82,7 @@ function SourceItem({ source, onRemove }) {
     // and a PubMed ID only links when it's a number PubMed can open
     const href = isPubMed
         ? /^\d+$/.test(value) ? `https://pubmed.ncbi.nlm.nih.gov/${value}/` : undefined
-        : httpUrl(value)
+        : httpUrl(value) ? value : undefined
     const displayText = isPubMed
         ? `PubMed: ${value}`
         : value.startsWith('https://doi.org/') ? value.replace('https://doi.org/', 'DOI: ') : value
@@ -115,13 +115,6 @@ function SourceItem({ source, onRemove }) {
             </Tooltip>
         </Group>
     )
-}
-
-function httpUrl(value) {
-    try {
-        const { protocol } = new URL(value)
-        if (protocol == "http:" || protocol == "https:") return value
-    } catch {}
 }
 
 // rows are rebuilt on every read, so compare what they hold
