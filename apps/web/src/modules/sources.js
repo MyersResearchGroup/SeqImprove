@@ -11,9 +11,10 @@ export const SourcePredicates = {
 
 /**
  * Reads a typed source: digits, "PMID: <n>" or a PubMed link is a PubMed ID (leading zeros
- * dropped); a DOI (bare, "doi:" or a doi.org link with or without the scheme, any registrant)
- * becomes https://doi.org/<doi>; any other http(s) link without a login or an IPv6 host is
- * kept, and one starting "www." without a scheme gets https:// (as doi.org/... does).
+ * dropped; an all-zero ID, which PubMed can't open, is none); a DOI (bare, "doi:" or a
+ * doi.org link with or without the scheme, any registrant) becomes https://doi.org/<doi>; any
+ * other http(s) link without a login or an IPv6 host is kept, and one starting "www." without
+ * a scheme gets https:// (as doi.org/... does).
  * Characters a URI can't hold (SICI DOIs have <, >, ;) are percent-encoded so the export
  * loads again.
  *
@@ -22,8 +23,8 @@ export const SourcePredicates = {
  */
 export function parseSource(text) {
     const input = text.trim()
-    const pubMed = input.match(/^(?:pmid:?\s*)?0*(\d+)$/i)
-        ?? input.match(/^(?:https?:\/\/)?(?:pubmed\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov\/pubmed)\/0*(\d+)\/?(?:[?#]\S*)?$/i)
+    const pubMed = input.match(/^(?:pmid:?\s*)?0*([1-9]\d*)$/i)
+        ?? input.match(/^(?:https?:\/\/)?(?:pubmed\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov\/pubmed)\/0*([1-9]\d*)\/?(?:[?#]\S*)?$/i)
     if (pubMed)
         return { predicate: SourcePredicates.PubMedId, value: pubMed[1] }
 
