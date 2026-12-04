@@ -1,6 +1,7 @@
 import { Box, ScrollArea, Text } from '@mantine/core'
 import { useForceUpdate, useIntersection } from '@mantine/hooks'
 import { useEffect, useState, useRef, useMemo, createElement } from 'react'
+import { getHighlightColor } from '../modules/util'
 
 export default function SequenceHighlighter({ sequence, annotations, onChange, isActive, wordSize, spacing = 12, scrollAreaProps = { h: 400 } }) {
     // force update when annotations are loaded -- forces refs to update
@@ -121,7 +122,7 @@ function colorFromAnnotations(annotations) {
     annotations.forEach(({ color }) => {
         // Create a dummy element to apply the color
         const dummyElement = document.createElement('div');
-        dummyElement.style.color = color;
+        dummyElement.style.color = getHighlightColor(color);
 
         document.body.appendChild(dummyElement);
 
