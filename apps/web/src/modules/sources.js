@@ -23,10 +23,13 @@ export const SourcePredicates = {
  */
 export function parseSource(text) {
     const input = text.trim()
-    const pubMed = input.match(/^(?:pmid:?\s*)?0*([1-9]\d*)$/i)
-        ?? input.match(/^(?:https?:\/\/)?(?:pubmed\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov\/pubmed)\/0*([1-9]\d*)\/?(?:[?#]\S*)?$/i)
-    if (pubMed)
-        return { predicate: SourcePredicates.PubMedId, value: pubMed[1] }
+    const pubMed = input.match(/^(?:pmid:?\s*)?(\d+)$/i)
+        ?? input.match(/^(?:https?:\/\/)?(?:pubmed\.ncbi\.nlm\.nih\.gov|(?:www\.)?ncbi\.nlm\.nih\.gov\/pubmed)\/(\d+)\/?(?:[?#]\S*)?$/i)
+    if (pubMed) {
+        // refused here, so an all-zero PubMed link isn't kept as a plain link either
+        const id = pubMed[1].replace(/^0+/, "")
+        return id ? { predicate: SourcePredicates.PubMedId, value: id } : null
+    }
 
     const doi = parseDOI(input)
     if (doi)
