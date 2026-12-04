@@ -85,7 +85,7 @@ function SourceItem({ source, onRemove }) {
         : httpUrl(value) ? value : undefined
     const displayText = isPubMed
         ? `PubMed: ${value}`
-        : value.startsWith('https://doi.org/') ? value.replace('https://doi.org/', 'DOI: ') : value
+        : value.startsWith('https://doi.org/') ? `DOI: ${decodeForDisplay(value.slice(16))}` : value
 
     return (
         <Group noWrap spacing="xs" sx={theme => ({
@@ -115,6 +115,16 @@ function SourceItem({ source, onRemove }) {
             </Tooltip>
         </Group>
     )
+}
+
+// a DOI is stored percent-encoded where a URI can't hold it (a SICI DOI's <, >, ;), so it's
+// shown the way it was typed; a value that won't decode is shown as stored
+function decodeForDisplay(text) {
+    try {
+        return decodeURIComponent(text)
+    } catch {
+        return text
+    }
 }
 
 // rows are rebuilt on every read, so compare what they hold
