@@ -25,27 +25,44 @@ export function toTitleCase(text) {
 */
 
 export function getColor(theme, color, level = 3) {
-    return theme.colors[color]?.[level] ?? color
+    return theme.colors[color]?.[level] ?? extraPalettes.get(color)?.[level] ?? color
+}
+
+// sequence highlights read theme names as CSS colors; extra colors use a light shade
+export function getHighlightColor(color) {
+    return extraPalettes.get(color)?.[3] ?? color
 }
 
 export function generateCyclicalColors(themeColors, amount, level) {
     const result = []
 
-    let index = 0
-    while (result.length < amount) {
-        const colorName = colorCycle[index++]
+    for (let index = 0; index < amount; index++) {
+        const colorName = index < colorCycle.length ?
+            colorCycle[index] :
+            extraColor(index - colorCycle.length)
         result.push(
             level == null ?
                 colorName :
-                themeColors[colorName][level]
+                getColor({ colors: themeColors }, colorName, level)
         )
-        index >= colorCycle.length && (index = 0)
     }
 
     return result
 }
 
 const colorCycle = ["pink", "yellow", "teal", "indigo", "red", "lime", "cyan", "violet", "orange", "green", "blue", "grape"]
+
+// shades for colors past the theme cycle, keyed by their base (shade 6) color
+const extraPalettes = new Map()
+const extraLightness = [95, 90, 84, 78, 64, 50, 40, 34, 28, 22]
+
+// golden-angle hue steps keep each extra color distinct from the ones before it
+function extraColor(index) {
+    const hue = ((40 + index * 137.508) % 360).toFixed(2)
+    const palette = extraLightness.map(lightness => `hsl(${hue}, 70%, ${lightness}%)`)
+    extraPalettes.set(palette[6], palette)
+    return palette[6]
+}
 
 // Error handling
 

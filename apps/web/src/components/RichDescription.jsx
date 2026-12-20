@@ -5,6 +5,7 @@ import { useMemo } from 'react'
 import { FaMinus } from "react-icons/fa"
 import { useStore } from '../modules/store'
 import TextLink from './TextLink'
+import { getColor } from '../modules/util'
 
 
 export default function RichDescription({ colorMap, onSelectionChange }) {
@@ -100,10 +101,10 @@ function Mention({ mention }) {
                         cursor: "pointer",
                         userSelect: "none",
                         borderRadius: 6,
-                        color: theme.colors[mention.color][9],
-                        backgroundColor: theme.colors[mention.color][1],
+                        color: getColor(theme, mention.color, 9),
+                        backgroundColor: getColor(theme, mention.color, 1),
                         "&:hover": {
-                            outline: "2px solid " + theme.colors[mention.color][3],
+                            outline: "2px solid " + getColor(theme, mention.color, 3),
                         },
 
                     })}
@@ -114,7 +115,7 @@ function Mention({ mention }) {
             </Popover.Target>
             <Popover.Dropdown>
                 <ColorSwatch
-                    color={theme.colors[mention.color][5]}
+                    color={getColor(theme, mention.color, 5)}
                     size={8}
                     sx={{ width: 60 }}
                 />
