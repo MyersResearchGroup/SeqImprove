@@ -1,5 +1,5 @@
 import { Container, Title, Tabs, Text, Space, LoadingOverlay, Button, Group, Header, List, ActionIcon, Tooltip, Textarea, Menu, Modal, TextInput, PasswordInput, Loader, Center, Select, SegmentedControl, Checkbox, TypographyStylesProvider } from '@mantine/core'
-import { useStore, mutateDocument, mutateDocumentForDisplayID } from '../modules/store'
+import { useStore, mutateDocumentForDisplayID } from '../modules/store'
 import { useCyclicalColors, useIsEmbedded } from "../hooks/misc"
 import { isEmbedded, postToParent, requestFromParent } from "../modules/embedded"
 import { fetchRootCollections, synBioHubUriPrefix } from "../modules/api"
@@ -17,12 +17,11 @@ import TextAnnotationModal from './TextAnnotationModal'
 import { TbDownload, TbUpload } from "react-icons/tb"
 import ReactMarkdown from 'react-markdown'
 import References from './References'
-import { FaHome, FaPencilAlt, FaTimes, FaCheck, FaChevronDown } from 'react-icons/fa'
+import { FaHome, FaChevronDown } from 'react-icons/fa'
 import { useState, useEffect, useRef } from "react"
 import { showErrorNotification, showNotificationSuccess, showWarningNotification } from "../modules/util"
 import { Graph, SBOL2GraphView } from "sbolgraph"
 import { createSBOLDocument } from '../modules/sbol'
-import FormSection from './FormSection'
 
 function SynBioHubClient({opened, onClose, setIsInteractingWithSynBioHub, synBioHubs}) {     
     const isLoggedInToSynBioHub = useStore(s => s.isLoggedInToSomeSynBioHub);
@@ -403,7 +402,6 @@ export default function CurationForm({ }) {
     // name the user never entered.
     const name = useStore(s => s.document?.root.title)
     const richDescription = useStore(s => s.document?.root.richDescription)
-    const source = useStore(s => s.document?.root.source)
 
     // colors for annotations
     const sequenceColors = useCyclicalColors(useStore(s => s.sequenceAnnotations.length))
@@ -447,50 +445,6 @@ export default function CurationForm({ }) {
     //     })
     // }, [])
 
-    // source editing state
-    const [ isEditingSource, setIsEditingSource ] = useState(false);
-    const [ workingSource, setWorkingSource ] = useState(source);
-    const [ sourceError, setSourceError ] = useState(false);
-
-    const handleStartSourceEdit = () => {
-        setIsEditingSource(true);
-        setWorkingSource(source);
-        setSourceError(false);
-    };
-    
-    const handleEndSourceEdit = (cancelled = false) => {
-        if (cancelled) {
-            setIsEditingSource(false);
-            setSourceError(false);
-            return;
-        }
-
-        // validate source if provided
-        if (workingSource && workingSource.trim()) {
-            const trimmedSource = workingSource.trim();
-            
-            // check if it's a valid URL/URI
-            try {
-                new URL(trimmedSource);
-            } catch {
-                // also accept URIs that might not be full URLs
-                const isValidUri = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmedSource);
-                if (!isValidUri) {
-                    setSourceError("Source should be a valid URL or URI");
-                    return;
-                }
-            }
-        }
-
-        setIsEditingSource(false);
-        setSourceError(false);
-
-        // update the source in the document
-        mutateDocument(useStore.setState, state => {
-            state.document.root.source = workingSource?.trim() || '';
-        });
-    };
-        
     const embedded = useIsEmbedded();
 
     // save-as prompt, shown when the file name is already taken in the workspace
@@ -751,46 +705,6 @@ export default function CurationForm({ }) {
                                               <TargetOrganismsSelection />
                                               <Space h={40} />
                                               <References />
-                                              <Space h={40} />
-                                              <FormSection title="Source" rightSection={
-                                                  isEditingSource ? (
-                                                      <Group spacing={6}>
-                                                          <ActionIcon onClick={() => handleEndSourceEdit(true)} color="red">
-                                                              <FaTimes />
-                                                          </ActionIcon>
-                                                          <ActionIcon onClick={() => handleEndSourceEdit(false)} color="green">
-                                                              <FaCheck />
-                                                          </ActionIcon>
-                                                      </Group>
-                                                  ) : (
-                                                      <ActionIcon onClick={handleStartSourceEdit}>
-                                                          <FaPencilAlt />
-                                                      </ActionIcon>
-                                                  )
-                                              }>
-                                                  {isEditingSource ? (
-                                                      <TextInput
-                                                          value={workingSource}
-                                                          onChange={(e) => {
-                                                              setWorkingSource(e.currentTarget.value);
-                                                              if (sourceError) setSourceError(false);
-                                                          }}
-                                                          placeholder="Enter URL/URI where this sequence was obtained"
-                                                          error={sourceError}
-                                                          onKeyDown={(e) => {
-                                                              if (e.key === 'Enter') {
-                                                                  handleEndSourceEdit(false);
-                                                              } else if (e.key === 'Escape') {
-                                                                  handleEndSourceEdit(true);
-                                                              }
-                                                          }}
-                                                      />
-                                                  ) : (
-                                                      <Text color="dimmed">
-                                                          {source ? source : "No source specified"}
-                                                      </Text>
-                                                  )}
-                                              </FormSection>                            
                                           </>}
                                     right={<SimilarParts />}
                                 />

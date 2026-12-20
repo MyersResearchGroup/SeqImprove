@@ -1,8 +1,9 @@
 import { set } from "lodash"
-import { Graph, S2ComponentDefinition, S2ComponentInstance, SBOL2GraphView } from "sbolgraph"
+import { Graph, node, S2ComponentDefinition, S2ComponentInstance, SBOL2GraphView } from "sbolgraph"
 import { TextBuffer } from "text-ranger"
 import { mutateDocument, useAsyncLoader, useStore } from "./store"
 import { HOMESPACE } from "./homespace"
+import { isSourceObject, SourcePredicates } from "./sources"
 
 const Prefix = `${HOMESPACE}/`
 
@@ -10,7 +11,9 @@ const Predicates = {
     RichDescription: `${Prefix}richDescription`,
     TargetOrganism: `${Prefix}targetOrganism`,
     Protein: `${Prefix}protein`,
-    Reference: `${Prefix}reference`,
+    Reference: SourcePredicates.Reference,
+    PubMedId: SourcePredicates.PubMedId,
+    WasDerivedFrom: SourcePredicates.WasDerivedFrom,
 }
 
 
@@ -48,11 +51,6 @@ Object.defineProperties(S2ComponentDefinition.prototype, {
     title: {
         get() { return this.getStringProperty("http://purl.org/dc/terms/title") },
         set(value) { this.setStringProperty("http://purl.org/dc/terms/title", value) },
-    },
-
-    source: {
-        get() { return this.getStringProperty("http://www.w3.org/ns/prov#wasDerivedFrom") },
-        set(value) { this.setStringProperty("http://www.w3.org/ns/prov#wasDerivedFrom", value) },
     },
 
     // role: {
@@ -106,20 +104,35 @@ Object.defineProperties(S2ComponentDefinition.prototype, {
         }
     },
 
-    references: {
-        get() { return this.getUriProperties(Predicates.Reference) },
-    },
-    addReference: {
+    // PubMed IDs are OBI_0001617 literals, DOIs and URLs are prov:wasDerivedFrom
+    sources: {
         get() {
-            return (function addReference(uri) {
-                this.insertUriProperty(Predicates.Reference, uri)
+            return [Predicates.PubMedId, Predicates.WasDerivedFrom, Predicates.Reference].flatMap(predicate =>
+                this.getProperties(predicate)
+                    .filter(object => object.value.trim())
+                    .map(object => ({
+                        predicate,
+                        value: object.value,
+                        literal: object.termType == "Literal",
+                    })))
+        },
+    },
+    addSource: {
+        get() {
+            return (function addSource({ predicate, value }) {
+                if (predicate == Predicates.PubMedId)
+                    this.insertProperty(predicate, node.createStringNode(value))
+                else
+                    this.insertUriProperty(predicate, value)
             }).bind(this)
         }
     },
-    removeReference: {
+    removeSource: {
         get() {
-            return (function removeReference(uri) {
-                this.graph.removeMatches(this.subject, Predicates.Reference, uri)
+            return (function removeSource(source) {
+                this.getProperties(source.predicate)
+                    .filter(object => isSourceObject(object, source))
+                    .forEach(object => this.graph.removeMatches(this.subject, source.predicate, object))
             }).bind(this)
         }
     },
