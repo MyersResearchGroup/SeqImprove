@@ -539,7 +539,7 @@ a server restart.
 | `SEQIMPROVE_MAX_CACHED_PRIVATE` | 32 | parsed **private** libraries in RAM | **~15–20× the XML** |
 | `SEQIMPROVE_MAX_CACHED_PER_USER` | 8 | one account's share of the private pool | — |
 | `SEQIMPROVE_MAX_CACHED_SUBSETS` | 12 | merged libraries in RAM | ~0 (see below) |
-| `SEQIMPROVE_MAX_REMOTE_LIBRARIES` | 32 | FlashText dict entries | ~0 (references) |
+| `SEQIMPROVE_MAX_FLASHTEXT_MATCHERS` | 2 | FlashText keyword tries in RAM, one per library selection (replaced the FlashText dict and `SEQIMPROVE_MAX_REMOTE_LIBRARIES` when SYNBICT moved to `part-store`) | ~290 bytes per library base: ~81 MB for all ten shipped libraries; rebuilt in ~0.2 s |
 | `SEQIMPROVE_CACHE_TTL_HOURS` | 72 | how long an unused **private** download or index survives (public and shipped ones are bounded by the caps instead) | — |
 | `SEQIMPROVE_JANITOR_INTERVAL_MINUTES` | 60 | how often the sweep runs | — |
 | `SEQIMPROVE_REMOTE_FRESHNESS_MINUTES` | 5 | how long a cached copy is reused before re-checking SynBioHub | one request |

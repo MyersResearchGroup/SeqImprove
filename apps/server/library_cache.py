@@ -1130,14 +1130,18 @@ class IndexManager:
     - Persistent indexes survive server restarts
     - Content-hash based invalidation
     - LRU eviction when max capacity reached
-    - Support for BWA, Minimap2, and BLASTN indexes
+    - Support for BWA, Minimap2, and BLASTN indexes, and the bare library FASTA
+      that FlashText builds its trie from
     """
 
     # index file extensions for each algorithm (only required files)
     INDEX_FILES = {
         'bwa': ['.amb', '.ann', '.bwt', '.pac', '.sa'],
         'minimap2': ['.mmi'],
-        'blast': ['.nhr', '.nin', '.nsq']  # only required files, .ndb/.not/.ntf/.nto are optional
+        'blast': ['.nhr', '.nin', '.nsq'],  # only required files, .ndb/.not/.ntf/.nto are optional
+        # FlashText has no index file: its "index" is library.fasta alone, which
+        # has_index checks for every algorithm.
+        'flashtext': [],
     }
 
     def __init__(self,
@@ -1263,8 +1267,12 @@ class IndexManager:
             extensions = self.INDEX_FILES.get(algo_lower, [])
             index_prefix = index_dir / "index"
 
-            for ext in extensions:
-                if not (Path(str(index_prefix) + ext)).exists():
+            required = [Path(str(index_prefix) + ext) for ext in extensions]
+            # Every index directory holds the FASTA it was built from, and it is
+            # all FlashText reads, so a missing one makes the index incomplete.
+            required.append(index_dir / "library.fasta")
+            for path in required:
+                if not path.exists():
                     # index is incomplete, remove metadata
                     del self._metadata.indexes[index_key]
                     if index_key in self._access_order:
@@ -1414,8 +1422,11 @@ class IndexManager:
                     'blast': 'blast'
                 }
                 tool_name = algo_map.get(algorithm.lower(), algorithm.lower())
-                # The slow part, deliberately outside self._lock.
-                extractor.build_index(staged_fasta, staged_prefix, tool_name)
+                # The slow part, deliberately outside self._lock. FlashText
+                # builds its trie from the FASTA at run time, so the FASTA
+                # written above is its whole index.
+                if tool_name != 'flashtext':
+                    extractor.build_index(staged_fasta, staged_prefix, tool_name)
 
                 # Publish: evict if needed, then move the finished index in.
                 with self._lock:

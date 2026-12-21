@@ -1079,6 +1079,40 @@ def test_concurrency_index_is_pinned_before_it_is_built():
         ws.close()
 
 
+def test_flashtext_index_is_the_library_fasta():
+    """FlashText's index is the library FASTA alone, with no index tool run.
+
+    part-store's FlashText builds its trie from the FASTA at run time, so the
+    IndexManager must not shell out to bwa/makeblastdb for it, must count the
+    FASTA as a complete index, and must hand back a FASTA the matcher finds
+    the library's parts in.
+    """
+    from sequences_to_features.FlashTextMatcher import FlashTextMatcher
+    ws = Workspace()
+    # From __dict__, so a staticmethod is restored as one.
+    original = LC.FeatureExtractor.__dict__["build_index"]
+
+    def no_index_tool(*args, **kwargs):
+        raise AssertionError("FlashText ran an index tool")
+
+    LC.FeatureExtractor.build_index = staticmethod(no_index_tool)
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        prefix, fasta = ws.index.get_or_create_index("FlashText", [lib])
+        assert os.path.isfile(fasta), "no library FASTA was written"
+        assert ws.index.has_index("FlashText", [lib]), "FASTA alone not counted as an index"
+
+        inline, rc = FlashTextMatcher(fasta, 14).extract_matches(H.test_part_sequence())
+        found = {f.identity.split("/")[-2] for features, _s, _e in inline + rc for f in features}
+        assert found == {"p"}, f"matcher found {found} in the FASTA"
+
+        os.remove(fasta)
+        assert not ws.index.has_index("FlashText", [lib]), "index without its FASTA counted as valid"
+    finally:
+        LC.FeatureExtractor.build_index = original
+        ws.close()
+
+
 def main():
     pattern = sys.argv[1] if len(sys.argv) > 1 else ""
     tests = [(name, fn) for name, fn in sorted(globals().items())
