@@ -1139,7 +1139,7 @@ class IndexManager:
         'bwa': ['.amb', '.ann', '.bwt', '.pac', '.sa'],
         'minimap2': ['.mmi'],
         'blast': ['.nhr', '.nin', '.nsq'],  # only required files, .ndb/.not/.ntf/.nto are optional
-        # FlashText has no index file: its "index" is library.fasta alone, which
+        # FlashText has no index file: its "index" is index.fasta alone, which
         # has_index checks for every algorithm.
         'flashtext': [],
     }
@@ -1268,9 +1268,13 @@ class IndexManager:
             index_prefix = index_dir / "index"
 
             required = [Path(str(index_prefix) + ext) for ext in extensions]
-            # Every index directory holds the FASTA it was built from, and it is
-            # all FlashText reads, so a missing one makes the index incomplete.
-            required.append(index_dir / "library.fasta")
+            # Every index directory holds the FASTA it was built from, at
+            # <index_prefix>.fasta. Minimap2 aligns against it (the .mmi can't
+            # take the short -k/-w seeds) and it is all FlashText reads, so a
+            # missing one makes the index incomplete. An index cached before
+            # the FASTA moved here from library.fasta fails this check and is
+            # rebuilt once.
+            required.append(Path(str(index_prefix) + ".fasta"))
             for path in required:
                 if not path.exists():
                     # index is incomplete, remove metadata
@@ -1384,8 +1388,11 @@ class IndexManager:
             staging_dir = Path(tempfile.mkdtemp(prefix=f".build_{index_key}_",
                                                 dir=str(self.cache_dir)))
             try:
-                staged_fasta = str(staging_dir / "library.fasta")
+                # SYNBICT's aligners find the library FASTA at
+                # <index_prefix>.fasta -- Minimap2Aligner reads it directly --
+                # so it is written there rather than under a name of our own.
                 staged_prefix = str(staging_dir / "index")
+                staged_fasta = staged_prefix + ".fasta"
 
                 # Reading the library documents needs the cache lock; building
                 # does not.
@@ -1436,8 +1443,8 @@ class IndexManager:
                     staging_dir.rename(index_dir)
                     staging_dir = None  # ownership transferred
 
-                    fasta_path = str(index_dir / "library.fasta")
                     index_prefix = str(index_dir / "index")
+                    fasta_path = index_prefix + ".fasta"
 
                     now = time.time()
                     self._metadata.indexes[index_key] = IndexInfo(

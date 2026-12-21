@@ -508,7 +508,7 @@ def test_cleanup_removes_index_with_its_library():
         now = time.time()
         ws.index._metadata.indexes[key] = LC.IndexInfo(
             "blastn", [ws.cache.get_library_hash(path)], key,
-            str(index_dir / "index"), str(index_dir / "library.fasta"), now, now, [path])
+            str(index_dir / "index"), str(index_dir / "index.fasta"), now, now, [path])
         ws.index._access_order[key] = now
 
         ws.cache._metadata.libraries[os.path.abspath(path)].last_accessed = now - 1000 * 3600
@@ -537,7 +537,7 @@ def test_cleanup_ages_out_only_private_indexes():
                 (index_dir / f"index{ext}").write_text("x")
             ws.index._metadata.indexes[key] = LC.IndexInfo(
                 "blastn", [ws.cache.get_library_hash(path)], key,
-                str(index_dir / "index"), str(index_dir / "library.fasta"),
+                str(index_dir / "index"), str(index_dir / "index.fasta"),
                 stale, stale, [path])
             ws.index._access_order[key] = stale
             return index_dir
@@ -777,7 +777,7 @@ def test_update_retires_the_superseded_index():
         now = time.time()
         ws.index._metadata.indexes[key] = LC.IndexInfo(
             "blastn", [ws.cache.get_library_hash(lib)], key,
-            str(index_dir / "index"), str(index_dir / "library.fasta"), now, now, [lib])
+            str(index_dir / "index"), str(index_dir / "index.fasta"), now, now, [lib])
         ws.index._access_order[key] = now
 
         H.write_library(lib, {"p1": H.PARTS["promoter_region"],
