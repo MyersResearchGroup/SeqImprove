@@ -20,11 +20,40 @@ const Predicates = {
 /**
  * Add some additional utility members to the sboljs classes
  */
+/**
+ * The part SeqImprove curates: the document's top-level ComponentDefinition.
+ *
+ * sbolgraph's rootComponentDefinitions skips every ComponentDefinition that
+ * anything references through sbol:definition, FunctionalComponents included.
+ * Tools such as SBOLCanvas wrap the design in a ModuleDefinition whose
+ * FunctionalComponent points at the top-level part, so that list comes back
+ * empty. Fall back to the structural root, which only skips definitions used
+ * as a sub-Component of another part.
+ *
+ * @param {SBOL2GraphView} view
+ * @return {S2ComponentDefinition | undefined}
+ */
+export function getRootComponentDefinition(view) {
+    return view.rootComponentDefinitions[0] ?? view.structurallyRootComponentDefinitions[0]
+}
+
 Object.defineProperty(SBOL2GraphView.prototype, "root", {
     get() {
-        return this.rootComponentDefinitions[0]
+        return getRootComponentDefinition(this)
     }
 })
+
+/**
+ * Thrown when a document parses but holds no ComponentDefinition to curate,
+ * e.g. an SBOLCanvas export with only a ModuleDefinition. Such a file is valid
+ * SBOL2, so the generic "invalid SBOL" message would mislead.
+ */
+export class NoComponentDefinitionError extends Error {
+    constructor() {
+        super("The document contains no ComponentDefinition.")
+        this.name = "NoComponentDefinitionError"
+    }
+}
 
 Object.defineProperties(S2ComponentDefinition.prototype, {
     sequence: {
@@ -149,6 +178,8 @@ Object.defineProperties(S2ComponentDefinition.prototype, {
 export async function createSBOLDocument(sbolContent) {
     let document = new SBOL2GraphView(new Graph());
     await document.loadString(sbolContent);
+
+    if (!document.root) throw new NoComponentDefinitionError()
 
     // initialize rich description as regular description if one doesn't exist
     if (!document.root.richDescription) {
@@ -300,27 +331,34 @@ export function incrementVersion(componentDefinition) {
  * @return {any[]} 
  */
 export function getExistingSequenceAnnotations(componentDefinition) {
-    return componentDefinition.sequenceAnnotations.map(sa => ({
-        id: sa.persistentIdentity,
-        name: sa.displayName,
-        // Envelope from the first range — kept for backward compatibility.
-        location: [sa.locations[0].start - 1, sa.locations[0].end],
-        // All locations as [start, end] pairs — wrap-around features on
-        // circular plasmids have two ranges; the highlighter renders each.
-        // Clamp start-1 to 0 so SYNBICT2's `start=0` wrap-around Range
-        // doesn't produce a negative array index.
-        locations: sa.locations.map(loc => [Math.max(0, loc.start - 1), loc.end]),
-        // A SequenceAnnotation that points at a Component is a *part* annotation
-        // (the region is a known component). One without is a bare sequence
-        // feature -- what a GenBank import produces, since GenBank features
-        // carry no component identity.
-        isPart: !!sa.component,
-        // Part annotations describe components that are genuinely in the
-        // document, so they start checked. Bare features start unchecked, which
-        // is what #196 asks for on a GenBank import. This matters beyond the
-        // checkbox: exportDocument deletes everything left unchecked.
-        enabled: !!sa.component,
-    }))
+    // Only Range locations have coordinates to show. An annotation with none
+    // (e.g. SBOLCanvas's GenericLocation for a part without a sequence) can't
+    // be placed on the sequence, so it is left out of the list -- and so stays
+    // in the document untouched, since exportDocument only deletes listed
+    // annotations that are unchecked.
+    return componentDefinition.sequenceAnnotations
+        .filter(sa => sa.rangeLocations.length > 0)
+        .map(sa => ({
+            id: sa.persistentIdentity,
+            name: sa.displayName,
+            // Envelope from the first range — kept for backward compatibility.
+            location: [sa.rangeLocations[0].start - 1, sa.rangeLocations[0].end],
+            // All ranges as [start, end] pairs — wrap-around features on
+            // circular plasmids have two ranges; the highlighter renders each.
+            // Clamp start-1 to 0 so SYNBICT2's `start=0` wrap-around Range
+            // doesn't produce a negative array index.
+            locations: sa.rangeLocations.map(loc => [Math.max(0, loc.start - 1), loc.end]),
+            // A SequenceAnnotation that points at a Component is a *part* annotation
+            // (the region is a known component). One without is a bare sequence
+            // feature -- what a GenBank import produces, since GenBank features
+            // carry no component identity.
+            isPart: !!sa.component,
+            // Part annotations describe components that are genuinely in the
+            // document, so they start checked. Bare features start unchecked, which
+            // is what #196 asks for on a GenBank import. This matters beyond the
+            // checkbox: exportDocument deletes everything left unchecked.
+            enabled: !!sa.component,
+        }))
 }
 
 
