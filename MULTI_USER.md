@@ -41,6 +41,7 @@ product or architecture call.
   - [Migrating caches written before partitioning](#migrating-caches-written-before-partitioning)
   - [Scheduled cleanup](#scheduled-cleanup)
   - [Shipped libraries resident; imported ones lazy](#shipped-libraries-resident-imported-ones-lazy)
+  - [Annotation reads a part store, not parsed libraries](#annotation-reads-a-part-store-not-parsed-libraries)
 - [Configuration reference](#configuration-reference)
   - [The merged-library cache needs no pool of its own](#the-merged-library-cache-needs-no-pool-of-its-own)
   - [Two pools, not one queue](#two-pools-not-one-queue)
@@ -500,6 +501,10 @@ very much still cached.
 
 ### Shipped libraries resident; imported ones lazy
 
+> Superseded by [the part store](#annotation-reads-a-part-store-not-parsed-libraries):
+> no library is parsed into memory any more, shipped or imported. The shipped
+> set is still registered at startup and still protected.
+
 Two different sets, treated differently on purpose.
 
 **Shipped libraries** (`assets/synbict/feature-libraries/`, ten files) are a
@@ -526,6 +531,67 @@ needs it.
 
 Real sizing still wants load data.
 
+### Annotation reads a part store, not parsed libraries
+
+Everything above bounds how many libraries are held as parsed pySBOL2
+Documents, because that was where the memory went: ~18× the XML per library,
+and a fresh copy of every selected library for each similar-match or Prokka
+run, since variants were made inside the library Documents. SYNBICT's
+`part-store` branch removes the need to parse them at all, and SeqImprove now
+uses it:
+
+- **An index build streams the libraries.** `IndexManager.create_index` calls
+  SYNBICT's `PartStore.build` (what its `-bi` does), which reads the XML with lxml
+  one element at a time and writes, in one pass, the DNA FASTA the aligners
+  index, the protein FASTA Prokka searches, and `index.parts.sqlite`: one row per
+  part and one compressed RDF/XML fragment per ComponentDefinition and Sequence.
+  No Document is built. `has_index` requires all three files, so an index
+  cached before this change is rebuilt once.
+- **A run loads only the parts it hits.** Each request opens the index's store
+  and wraps it in its own `StoreFeatureLibrary`, which loads a hit part (and what
+  it references) into a working Document of that request's. Variants are made
+  from those copies, so the shared and fresh paths are one path now.
+- **Prokka reads the same build.** Its database is the index's
+  `index_protein.fasta`, and CDS ids map back to parts through the store's
+  `cds_id_map`, so the two always agree. The separate `<cache>/protein/` FASTA
+  and the per-request `FeatureExtractor` are gone.
+- **Startup and imports parse nothing.** Registering the shipped libraries,
+  downloading and importing check that the file is well-formed XML with parts
+  (and record its use for the janitor), and keep nothing.
+
+The Document and FeatureLibrary caches and their pools are still in
+`LibraryCache`, still bounded, but nothing on the request path calls them.
+
+Measured on the test plasmid, one fresh process per row, peak RSS (about 80 MB
+of it is Python, Flask and pySBOL2 before any library is touched):
+
+| Run (10 shipped libraries unless noted) | Before | Part store |
+|---|---|---|
+| BLASTN, 2 libraries | 190 MB, first run 4.0 s | 94 MB, 0.4 s |
+| BLASTN | 194 MB, 4.0 s | 95 MB, 0.7 s |
+| BWA | 195 MB, 4.1 s | 96 MB, 0.6 s |
+| FlashText (its trie is ~80 MB of this) | 266 MB, 4.2 s | 177 MB, 0.8 s |
+| BLASTN, similar matches | 277 MB, repeat runs 2.9 s | 101 MB, 0.6 s |
+| BLASTN + Prokka | 279 MB, repeat runs 3.7 s | 95 MB, 1.2 s |
+
+So what the libraries cost drops from 110–200 MB to about 15 MB, and stays
+there whatever their size; on a 100 MB library SYNBICT measures 1.8 GB against
+121 MB. Annotations are unchanged: 12 configurations (four algorithms, exact,
+similar, NMS, circular, minimum length, Prokka exact and similar) give the same
+parts, locations, sequences and descriptions as before. Minimap2 numbers its
+annotations in a different order, because the FASTA now lists the libraries in
+path order.
+
+The price is disk: the store over all ten libraries is 3.2 MB, against 0.7 MB
+for a BLASTN index. It is stored once per library selection, not once per
+algorithm: the FASTA files and the store depend only on the libraries, so an
+index for a second algorithm hard-links the first one's instead of building
+them again (`IndexManager._link_library_build`). Nothing writes those files
+after an index is published, so sharing them is safe, and a hard link keeps
+them until the last index using them is evicted, so eviction, pinning and the
+janitor are unchanged. With all four algorithms over the same selections the
+cache took 6.9 MB instead of 20 MB, and the second algorithm skips the build.
+
 ## Configuration reference
 
 Everything tunable, in one place. All are read at import time, so a change needs
@@ -533,22 +599,23 @@ a server restart.
 
 | Variable | Default | Bounds | Cost per entry |
 |---|---|---|---|
-| `SEQIMPROVE_MAX_INDEXES` | 150 | alignment indexes on disk | 0.6–1.2 MB |
+| `SEQIMPROVE_MAX_INDEXES` | 150 | alignment indexes on disk, with their part stores | 0.6–1.2 MB of index; the part store (3.2 MB for the ten shipped libraries) is shared by every algorithm's index over the same libraries |
 | `SEQIMPROVE_MAX_REMOTE_FILES` | 200 | downloaded SynBioHub XML on disk | the file |
-| `SEQIMPROVE_MAX_CACHED_PUBLIC` | 16 | parsed **public** libraries in RAM | **~15–20× the XML** |
-| `SEQIMPROVE_MAX_CACHED_PRIVATE` | 32 | parsed **private** libraries in RAM | **~15–20× the XML** |
+| `SEQIMPROVE_MAX_CACHED_PUBLIC` | 16 | parsed **public** libraries in RAM (annotation no longer parses any; see [the part store](#annotation-reads-a-part-store-not-parsed-libraries)) | ~15–20× the XML |
+| `SEQIMPROVE_MAX_CACHED_PRIVATE` | 32 | parsed **private** libraries in RAM (likewise) | ~15–20× the XML |
 | `SEQIMPROVE_MAX_CACHED_PER_USER` | 8 | one account's share of the private pool | — |
 | `SEQIMPROVE_MAX_CACHED_SUBSETS` | 12 | merged libraries in RAM | ~0 (see below) |
-| `SEQIMPROVE_MAX_REMOTE_LIBRARIES` | 32 | FlashText dict entries | ~0 (references) |
+| `SEQIMPROVE_MAX_FLASHTEXT_MATCHERS` | 2 | FlashText keyword tries in RAM, one per library selection (replaced the FlashText dict and `SEQIMPROVE_MAX_REMOTE_LIBRARIES` when SYNBICT moved to `part-store`) | ~290 bytes per library base: ~81 MB for all ten shipped libraries; rebuilt in ~0.2 s |
 | `SEQIMPROVE_CACHE_TTL_HOURS` | 72 | how long an unused **private** download or index survives (public and shipped ones are bounded by the caps instead) | — |
 | `SEQIMPROVE_JANITOR_INTERVAL_MINUTES` | 60 | how often the sweep runs | — |
 | `SEQIMPROVE_REMOTE_FRESHNESS_MINUTES` | 5 | how long a cached copy is reused before re-checking SynBioHub | one request |
 | `SEQIMPROVE_PRUNE_PUBLIC` | 0 | set to 1 to age out public downloads too | — |
 | `SEQIMPROVE_THREADS` | 8 | waitress worker threads — concurrent requests (see F) | memory of one annotation |
 
-Only the two `MAX_CACHED_PUBLIC`/`MAX_CACHED_PRIVATE` pools are real memory
-levers: a `FeatureLibrary` is a thin index over Documents it does not own, so the
-merged-subset and FlashText caps bound dictionaries rather than RAM.
+Since annotation reads the part store, the real memory levers are
+`SEQIMPROVE_THREADS` (each concurrent run holds only its hit parts) and
+`SEQIMPROVE_MAX_FLASHTEXT_MATCHERS`. The `MAX_CACHED_*` pools bound caches that
+nothing on the request path fills any more.
 
 ### The merged-library cache needs no pool of its own
 
@@ -749,8 +816,9 @@ at its default of 4 threads. That is the ceiling on concurrent requests, and a
 Prokka run or an index build holds its thread for minutes.
 
 Both now read `SEQIMPROVE_THREADS`, default 8. More threads mostly wait on
-subprocesses, so they are cheap in CPU, but each annotation holds parsed
-Documents in memory — raise it together with the container's memory.
+subprocesses, so they are cheap in CPU. Each annotation used to hold parsed
+Documents of its libraries; with the part store it holds only the parts it hit,
+so memory is much less of a limit than it was.
 
 ### G. All state is per-process, so this does not scale horizontally
 

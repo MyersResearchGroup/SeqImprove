@@ -100,6 +100,45 @@ def stub_synbiohub(body_holder):
     return body_holder
 
 
+class stub_index_build:
+    """Replace the part store build and the index tool with fakes that only
+    write the files has_index looks for, optionally slowly.
+
+    For tests about the IndexManager's locking and eviction, which should not
+    depend on bwa/makeblastdb being installed or on how long they take.
+    """
+
+    def __init__(self, delay=0.0):
+        self.delay = delay
+
+    def __enter__(self):
+        self.saved = (LC.PartStore, LC.FeatureExtractor)
+        delay = self.delay
+
+        class FakePartStore:
+            @staticmethod
+            def build(sources, path, fasta_path=None, protein_fasta_path=None):
+                for out, text in ((path, "store"), (fasta_path, ">x\nACGT\n"),
+                                  (protein_fasta_path, ">CDS_000001\nM\n")):
+                    with open(out, "w") as f:
+                        f.write(text)
+
+        class FakeExtractor:
+            @staticmethod
+            def build_index(fasta, prefix, tool):
+                time.sleep(delay)
+                for ext in LC.IndexManager.INDEX_FILES.get("blast", [".nhr"]):
+                    with open(prefix + ext, "w") as f:
+                        f.write("idx")
+
+        LC.PartStore, LC.FeatureExtractor = FakePartStore, FakeExtractor
+        return self
+
+    def __exit__(self, *exc):
+        LC.PartStore, LC.FeatureExtractor = self.saved
+        return False
+
+
 # ---------------------------------------------------------------- req 4:更新
 
 def test_update_local_library_is_seen():
@@ -328,22 +367,7 @@ def test_tenancy_partition_path_is_filesystem_safe():
 def test_concurrency_distinct_indexes_build_in_parallel():
     """Different indexes must not queue behind each other."""
     ws = Workspace(max_indexes=50)
-    original = LC.FeatureExtractor
-
-    class SlowExtractor:
-        def __init__(self, docs):
-            pass
-
-        def write_fasta(self, path):
-            open(path, "w").write(">x\nACGT\n")
-
-        def build_index(self, fasta, prefix, tool):
-            time.sleep(0.4)
-            for ext in LC.IndexManager.INDEX_FILES.get("blast", [".nhr"]):
-                open(prefix + ext, "w").write("idx")
-
-    LC.FeatureExtractor = SlowExtractor
-    ws.cache.get_documents_for_libraries = lambda paths: [None]
+    stub = stub_index_build(delay=0.4).__enter__()
     try:
         libs = [ws.loose_library(f"l{i}", {f"p{i}": H.PARTS["promoter_region"]})
                 for i in range(4)]
@@ -366,7 +390,7 @@ def test_concurrency_distinct_indexes_build_in_parallel():
         assert elapsed < 1.5, f"took {elapsed:.2f}s -- builds serialised"
         assert len(ws.index._metadata.indexes) == 5, ws.index._metadata.indexes
     finally:
-        LC.FeatureExtractor = original
+        stub.__exit__()
         ws.close()
 
 
@@ -424,7 +448,12 @@ def test_concurrency_single_lock():
 
 
 def test_capacity_shipped_libraries_are_never_evicted():
-    """assets/ libraries stay resident however many imports arrive."""
+    """assets/ libraries, once parsed, stay resident however many imports arrive.
+
+    Registering them parses nothing (annotation reads the part store), so the
+    test parses them itself; what it checks is that protection still holds
+    for anything that does.
+    """
     ws = Workspace()
     # These fixtures are loose files, not under remote/u/, so they land in the
     # public pool -- that is the cap to squeeze for this test.
@@ -435,6 +464,8 @@ def test_capacity_shipped_libraries_are_never_evicted():
             ws.local_library(f"L{i}", {f"L{i}": H.PARTS["promoter_region"]})
         ws.cache.preload_libraries(ws.assets)
         shipped = list(ws.cache._library_name_map.values())
+        for path in shipped:
+            ws.cache.get_feature_library(path)
 
         for i in range(10):
             path = ws.loose_library(f"imported{i}", {f"i{i}": H.PARTS["terminator_region"]})
@@ -508,7 +539,7 @@ def test_cleanup_removes_index_with_its_library():
         now = time.time()
         ws.index._metadata.indexes[key] = LC.IndexInfo(
             "blastn", [ws.cache.get_library_hash(path)], key,
-            str(index_dir / "index"), str(index_dir / "library.fasta"), now, now, [path])
+            str(index_dir / "index"), str(index_dir / "index.fasta"), now, now, [path])
         ws.index._access_order[key] = now
 
         ws.cache._metadata.libraries[os.path.abspath(path)].last_accessed = now - 1000 * 3600
@@ -537,7 +568,7 @@ def test_cleanup_ages_out_only_private_indexes():
                 (index_dir / f"index{ext}").write_text("x")
             ws.index._metadata.indexes[key] = LC.IndexInfo(
                 "blastn", [ws.cache.get_library_hash(path)], key,
-                str(index_dir / "index"), str(index_dir / "library.fasta"),
+                str(index_dir / "index"), str(index_dir / "index.fasta"),
                 stale, stale, [path])
             ws.index._access_order[key] = stale
             return index_dir
@@ -777,7 +808,7 @@ def test_update_retires_the_superseded_index():
         now = time.time()
         ws.index._metadata.indexes[key] = LC.IndexInfo(
             "blastn", [ws.cache.get_library_hash(lib)], key,
-            str(index_dir / "index"), str(index_dir / "library.fasta"), now, now, [lib])
+            str(index_dir / "index"), str(index_dir / "index.fasta"), now, now, [lib])
         ws.index._access_order[key] = now
 
         H.write_library(lib, {"p1": H.PARTS["promoter_region"],
@@ -1043,21 +1074,7 @@ def test_concurrency_index_is_pinned_before_it_is_built():
     and lands on the same key the build will use.
     """
     ws = Workspace(max_indexes=1)
-    original = LC.FeatureExtractor
-
-    class StubExtractor:
-        def __init__(self, docs):
-            pass
-
-        def write_fasta(self, path):
-            open(path, "w").write(">x\nACGT\n")
-
-        def build_index(self, fasta, prefix, tool):
-            for ext in LC.IndexManager.INDEX_FILES.get("blast", [".nhr"]):
-                open(prefix + ext, "w").write("idx")
-
-    LC.FeatureExtractor = StubExtractor
-    ws.cache.get_documents_for_libraries = lambda paths: [None]
+    stub = stub_index_build().__enter__()
     try:
         lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
         other = ws.loose_library("other", {"q": H.PARTS["cds_region"]})
@@ -1075,7 +1092,140 @@ def test_concurrency_index_is_pinned_before_it_is_built():
 
         assert not ws.index._pinned.get(key), "pin outlived the block"
     finally:
-        LC.FeatureExtractor = original
+        stub.__exit__()
+        ws.close()
+
+
+def test_flashtext_index_is_the_library_fasta():
+    """FlashText's index is the library FASTA alone, with no index tool run.
+
+    part-store's FlashText builds its trie from the FASTA at run time, so the
+    IndexManager must not shell out to bwa/makeblastdb for it, must count the
+    FASTA as a complete index, and must hand back a FASTA the matcher finds
+    the library's parts in.
+    """
+    from sequences_to_features.FlashTextMatcher import FlashTextMatcher
+    ws = Workspace()
+    # From __dict__, so a staticmethod is restored as one.
+    original = LC.FeatureExtractor.__dict__["build_index"]
+
+    def no_index_tool(*args, **kwargs):
+        raise AssertionError("FlashText ran an index tool")
+
+    LC.FeatureExtractor.build_index = staticmethod(no_index_tool)
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        prefix, fasta = ws.index.get_or_create_index("FlashText", [lib])
+        assert os.path.isfile(fasta), "no library FASTA was written"
+        assert ws.index.has_index("FlashText", [lib]), "FASTA alone not counted as an index"
+
+        inline, rc = FlashTextMatcher(fasta, 14).extract_matches(H.test_part_sequence())
+        found = {f.identity.split("/")[-2] for features, _s, _e in inline + rc for f in features}
+        assert found == {"p"}, f"matcher found {found} in the FASTA"
+
+        os.remove(fasta)
+        assert not ws.index.has_index("FlashText", [lib]), "index without its FASTA counted as valid"
+    finally:
+        LC.FeatureExtractor.build_index = original
+        ws.close()
+
+
+def test_part_store_annotation_parses_no_library():
+    """Registering, importing, indexing and reading parts must not build a
+    pySBOL2 Document for any library.
+
+    That is the whole memory saving of the part store: a parsed library costs
+    ~18x its XML, while an index build streams the XML and a run loads only
+    the parts its hits name.
+    """
+    from sequences_to_features.PartStore import PartStore, StoreFeatureLibrary
+    ws = Workspace()
+    stub_synbiohub({"body": "", "calls": 0})
+    try:
+        shipped = ws.local_library("shipped", {"p": H.PARTS["promoter_region"]})
+        ws.cache.preload_libraries(ws.assets)
+        imported = ws.cache.cache_remote_library_content(
+            PUBLIC_URL, H.library_text({"t": H.PARTS["terminator_region"]}),
+            principal="u_alice")
+        libs = [os.path.abspath(shipped), imported]
+
+        prefix, fasta = ws.index.get_or_create_index("FlashText", libs)
+        store = PartStore(LC.part_store_path(prefix))
+        try:
+            parts = StoreFeatureLibrary(store)
+            features = {f.identity.split("/")[-2]: f for f in parts.features}
+            assert set(features) == {"p", "t"}, sorted(features)
+            assert parts.max_feature_length() == max(len(f.nucleotides) for f in features.values())
+            hit = parts.get_definition(features["p"].identity)
+            assert hit is not None and hit.displayId == "p"
+        finally:
+            store.close()
+
+        assert os.path.isfile(LC.protein_fasta_path(prefix)), "no protein FASTA for Prokka"
+        assert not ws.cache._documents, \
+            f"parsed into memory: {[os.path.basename(p) for p in ws.cache._documents]}"
+        assert not ws.cache._feature_libraries and not ws.cache._subset_feature_libraries
+    finally:
+        ws.close()
+
+
+def test_index_without_its_part_store_is_rebuilt():
+    """An index directory written before the part store (or with it deleted)
+    must not count as an index: annotation would fail to open the store."""
+    ws = Workspace()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        with stub_index_build():
+            prefix, _fasta = ws.index.get_or_create_index("blastn", [lib])
+            assert ws.index.has_index("blastn", [lib])
+            os.remove(LC.part_store_path(prefix))
+            assert not ws.index.has_index("blastn", [lib]), "index without a part store counted"
+            ws.index.get_or_create_index("blastn", [lib])
+            assert os.path.isfile(LC.part_store_path(prefix)), "rebuild wrote no part store"
+    finally:
+        ws.close()
+
+
+def test_algorithms_share_one_part_store():
+    """Indexes over the same libraries share their FASTA files and part store.
+
+    They depend only on the libraries, so a second algorithm's index must link
+    the first one's in instead of building them again, and evicting the first
+    must leave the second whole.
+    """
+    from sequences_to_features.PartStore import PartStore
+    ws = Workspace()
+    saved = (LC.PartStore, LC.FeatureExtractor)
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        first, _ = ws.index.get_or_create_index("FlashText", [lib])
+
+        class NoBuild:
+            @staticmethod
+            def build(*args, **kwargs):
+                raise AssertionError("rebuilt the part store instead of sharing it")
+
+        class FakeBwa:
+            @staticmethod
+            def build_index(fasta, prefix, tool):
+                for ext in LC.IndexManager.INDEX_FILES["bwa"]:
+                    with open(prefix + ext, "w") as f:
+                        f.write("idx")
+
+        LC.PartStore, LC.FeatureExtractor = NoBuild, FakeBwa
+        second, _ = ws.index.get_or_create_index("bwa", [lib])
+        LC.PartStore, LC.FeatureExtractor = saved
+
+        assert first != second
+        for a, b in zip(LC.library_build_paths(first), LC.library_build_paths(second)):
+            assert os.stat(a).st_ino == os.stat(b).st_ino, f"{os.path.basename(b)} is a copy"
+
+        ws.index._remove_index(ws.index._compute_index_key("FlashText", [lib]))
+        assert ws.index.has_index("bwa", [lib]), "evicting one index broke the other"
+        store = PartStore(LC.part_store_path(second))
+        store.close()
+    finally:
+        LC.PartStore, LC.FeatureExtractor = saved
         ws.close()
 
 

@@ -21,12 +21,13 @@ import subprocess
 import tempfile
 import requests
 import re, sys
-from sequences_to_features import FeatureAnnotater, load_sbol, FeatureLibrary, download_sequences
+from sequences_to_features import load_sbol, FeatureLibrary, download_sequences
 from sequences_to_features.Annotator import SAMFeatureMapper, TableFeatureMapper, ProkkaTableFeatureMapper
 from sequences_to_features.FeatureAnnotatorBase import FeatureAnnotatorSimple
-from sequences_to_features.FeatureExtractor import FeatureExtractor
+from sequences_to_features.PartStore import PartStore, StoreFeatureLibrary
 from sequences_to_features import BwaAligner, Minimap2Aligner, BlastAligner, ProkkaAligner, ProkkaParser
 from sequences_to_features.ShortFeatureMatcher import ShortFeatureMatcher
+from sequences_to_features.FlashTextMatcher import FlashTextMatcher
 from waitress import serve
 
 conda_bin = os.path.expanduser("~/miniconda3/envs/synbict_conda/bin")
@@ -60,61 +61,53 @@ _PROKKA_HAS_OUTPUT_DIR = "output_dir" in inspect.signature(ProkkaAligner.__init_
 import identity
 from library_cache import (
     init_cache, get_library_cache, get_index_manager,
-    start_cache_janitor, LibraryCache, IndexManager
+    start_cache_janitor, LibraryCache, IndexManager,
+    part_store_path, protein_fasta_path
 )
 
 # cache instances — initialized in setup(), used throughout the app
 library_cache: LibraryCache = None
 index_manager: IndexManager = None
 
-# FlashText FeatureLibrary dict (keyed by path or SynBioHub URL)
-# For alignment algorithms, use library_cache.get_feature_library_for_subset() instead
-FEATURE_LIBRARIES = {}
-# FEATURE_LIBRARIES is mutated by /api/importUserLibrary and /api/deleteUserLibrary
-# while annotation requests read it, on a multi-threaded waitress server. Without
-# this a check-then-read ("is it cached?" -> FEATURE_LIBRARIES[url]) can KeyError
-# when another request deletes the entry in between.
-_feature_libraries_lock = threading.RLock()
+# FlashText matchers, one per library FASTA. part-store's FlashText is a matcher
+# like the aligners: it builds a keyword trie from the library FASTA that the
+# IndexManager writes, and its matches go through FeatureAnnotatorSimple with
+# the aligners' (SYNBICT2's FeatureAnnotater, which loaded the whole library
+# into a trie inside the annotator, is gone). SYNBICT's own get_matcher() can't
+# be used here: it keeps one global slot it clears on every new key, and a
+# matcher writes each run's results to its own attributes, so on this
+# multi-threaded server two runs at once would mix their matches. Each entry
+# here has its own lock, and the cache is small because a trie costs a few
+# hundred bytes per library base. Override the cap with
+# SEQIMPROVE_MAX_FLASHTEXT_MATCHERS.
+MAX_FLASHTEXT_MATCHERS = int(os.environ.get("SEQIMPROVE_MAX_FLASHTEXT_MATCHERS", "2"))
+_flashtext_matchers: "OrderedDict[tuple, tuple]" = OrderedDict()
+_flashtext_matchers_lock = threading.Lock()
 
 
-# Remote libraries held in memory for the FlashText path. Local libraries are
-# preloaded at startup and are a fixed set, but imported SynBioHub collections
-# accumulate one entry per (user, collection) with nothing to evict them -- a
-# slow leak that grows with every user. Bound just the remote ones.
-# Entries here are now references into LibraryCache, not private copies, and a
-# FeatureLibrary is a thin index over its Documents -- measured at +0.1 MB for
-# four libraries. The memory lives in the sbol2.Document (~15-20x the XML), which
-# LibraryCache owns and bounds via SEQIMPROVE_MAX_CACHED_LIBRARIES. So this cap
-# is really about keeping the dict itself tidy, not about RAM.
-# Override with SEQIMPROVE_MAX_REMOTE_LIBRARIES.
-MAX_REMOTE_FEATURE_LIBRARIES = int(os.environ.get("SEQIMPROVE_MAX_REMOTE_LIBRARIES", "32"))
-_remote_library_order: "OrderedDict[str, None]" = OrderedDict()
-
-
-def _remember_remote_library(key: str) -> None:
-    """Record a remote library as most-recently-used, evicting past the cap.
-
-    Caller must hold _feature_libraries_lock.
-    """
-    _remote_library_order.pop(key, None)
-    _remote_library_order[key] = None
-    while len(_remote_library_order) > MAX_REMOTE_FEATURE_LIBRARIES:
-        oldest, _ = _remote_library_order.popitem(last=False)
-        FEATURE_LIBRARIES.pop(oldest, None)
-        logger.info("Evicted least-recently-used remote library from memory")
-
-
-def _library_key(url: str, principal: str = None) -> str:
-    """Cache key for a remote library, partitioned the same way as disk.
-
-    Public collections keep a bare-URL key so all users share one entry. A
-    private one is namespaced by its owner: keying it by URL alone meant the
-    parts one user fetched with their token were returned to anyone else who
-    named the same URL.
-    """
-    canonical = identity.canonical_url(url)
-    partition, shared = identity.partition_for(canonical, principal)
-    return canonical if shared else f"{partition}\x00{canonical}"
+def _flashtext_matches(fasta_path: str, min_feature_length: int, sequence: str):
+    """(inline_matches, rc_matches) for ``sequence`` against the library FASTA."""
+    stat = os.stat(fasta_path)
+    key = (os.path.abspath(fasta_path), stat.st_mtime_ns, stat.st_size, min_feature_length)
+    with _flashtext_matchers_lock:
+        entry = _flashtext_matchers.get(key)
+        if entry is not None:
+            _flashtext_matchers.move_to_end(key)
+    if entry is None:
+        # Built outside the cache lock so one library's build doesn't hold up
+        # runs against another. Two requests for the same new library may both
+        # build it; setdefault keeps the first and the second is discarded.
+        built = (FlashTextMatcher(fasta_path, min_feature_length), threading.Lock())
+        with _flashtext_matchers_lock:
+            entry = _flashtext_matchers.setdefault(key, built)
+            _flashtext_matchers.move_to_end(key)
+            while len(_flashtext_matchers) > MAX_FLASHTEXT_MATCHERS:
+                _flashtext_matchers.popitem(last=False)
+    matcher, lock = entry
+    with lock:
+        inline_matches, rc_matches = matcher.extract_matches(sequence)
+    # extract_matches assigns fresh lists on each call, so these stay ours.
+    return inline_matches, rc_matches
 
 
 def _principal_from_request(request_data: dict) -> str:
@@ -165,7 +158,7 @@ def setup():
     sbol2.Config.setOption('validate', True)
     sbol2.Config.setOption('sbol_typed_uris', False)
 
-    # steps 1-2 — initialize caching system, read XML → SBOL docs + FeatureLibraries (kept forever)
+    # step 1 — initialize the library and index caches
     global library_cache, index_manager
     library_cache, index_manager = init_cache(
         cache_dir="./.cache/seqimprove",
@@ -180,20 +173,12 @@ def setup():
     # library and its index forever.
     start_cache_janitor(library_cache, index_manager)
 
-    # preload all feature libraries: XML → SBOL Documents → FeatureLibraries (permanent)
+    # Register the shipped libraries. Nothing is parsed into memory: a run
+    # reads its parts from the part store its index build writes, so the
+    # libraries are only ever streamed, once per index.
     feature_libraries_dir = "./assets/synbict/feature-libraries"
-    print(f"Preloading libraries from {feature_libraries_dir}...")
+    print(f"Registering libraries from {feature_libraries_dir}...")
     library_cache.preload_libraries(feature_libraries_dir)
-
-    # The shipped libraries above are now fully parsed and marked protected in
-    # LibraryCache, so they are resident and exempt from the LRU -- that set has
-    # to be servable at any moment.
-    #
-    # FEATURE_LIBRARIES is a separate dict consulted ONLY by the FlashText path;
-    # the aligner paths go through library_cache.get_feature_library_for_subset().
-    # It is filled lazily by create_feature_library(), which for a local library
-    # is just a handoff of the already-parsed object. What stays lazy is the
-    # per-user imported libraries, which are unbounded in number.
     print(f"Available libraries: {library_cache.get_available_library_names()}")
 
 app = Flask(__name__) # app = Quart(__name__)
@@ -214,68 +199,6 @@ def create_app():
 #
 # ===========================================================================================================================
 # ===========================================================================================================================
-
-def create_feature_library(part_library_file_name, principal: str = None,
-                           session_token: str = None):
-    if ('synbiohub.org' in part_library_file_name):
-        # The URL identifies the collection; the key identifies the cache slot.
-        # They differ for a private library, whose slot is namespaced by owner --
-        # keep them apart or the partition prefix ends up in the fetch URL.
-        canonical = identity.canonical_url(part_library_file_name)
-        key = _library_key(canonical, principal)
-        logger.info(f"Creating feature library for: {canonical}")
-
-        # Check if already in cache (user-imported or previous on-demand fetch)
-        with _feature_libraries_lock:
-            cached = FEATURE_LIBRARIES.get(key)
-            if cached is not None:
-                _remember_remote_library(key)   # refresh LRU position
-        if cached is not None:
-            logger.info(f"Library '{canonical}' found in cache.")
-            return cached
-
-        # Go through LibraryCache rather than parsing a second private copy.
-        # Measured: a FeatureLibrary is a thin index over its Documents and costs
-        # almost nothing (+0.1 MB for four libraries), while the Document itself
-        # is ~15-20x the XML. Parsing our own here meant the same remote library
-        # was held twice whenever both FlashText and an aligner used it -- ~20 MB
-        # of duplicate for a 1.3 MB collection. Sharing also brings remote
-        # libraries under the same LRU, TTL and update-detection as everything
-        # else, instead of pinning a private copy outside all of it.
-        path = library_cache.materialize_remote_library(
-            canonical, session_token=session_token, principal=principal)
-        if not path:
-            raise KeyError(f"Library '{canonical}' could not be fetched from SynBioHub "
-                           f"(it may be private, or you may not have access)")
-        try:
-            library = library_cache.get_feature_library(path)
-        except Exception as e:
-            raise KeyError(f"Failed to parse library '{canonical}': {e}")
-        with _feature_libraries_lock:
-            FEATURE_LIBRARIES[key] = library
-            _remember_remote_library(key)
-        logger.info(f"Loaded remote library '{canonical}' via shared cache")
-        return library
-
-    feature_libraries_dir = "./assets/synbict/feature-libraries"
-    feature_library_path = os.path.abspath(os.path.join(feature_libraries_dir, part_library_file_name))
-    with _feature_libraries_lock:
-        cached = FEATURE_LIBRARIES.get(feature_library_path)
-    if cached is not None:
-        return cached
-
-    if not os.path.exists(feature_library_path):
-        raise KeyError(f"Library not found: '{part_library_file_name}'. "
-                       f"Available libraries: {library_cache.get_available_library_names()}")
-    # Parsed on first FlashText use rather than at startup. LibraryCache keeps
-    # its own bounded copy, so this is a dict lookup after the first time.
-    library = library_cache.get_feature_library(feature_library_path)
-    with _feature_libraries_lock:
-        # Not LRU-tracked: the shipped libraries are a fixed set of about ten,
-        # LibraryCache holds them permanently anyway, and letting them compete
-        # with imports for the same slots would evict an import for no gain.
-        FEATURE_LIBRARIES[feature_library_path] = library
-    return library
 
 def sbh_pull_library(uri):
     feature_doc = sbol2.Document() #reinit
@@ -421,8 +344,9 @@ def clean_target_document(target_doc: sbol2.Document) -> sbol2.Document:
 
     return target_doc
 
-def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bool, algorithm: str,
-                    index_prefix: str, codon_matches: bool = False,
+def run_synbict_all(sbol_content: str, feature_library: StoreFeatureLibrary, exact_match: bool,
+                    algorithm: str, index_prefix: str, fasta_path: str = None,
+                    codon_matches: bool = False,
                     include_hypothetical: bool = False,
                     protein_exact_match: bool = True,
                     is_circular: bool = False,
@@ -430,10 +354,11 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
                     apply_nms: bool = False,
                     min_feature_length: int = DEFAULT_MIN_FEATURE_LENGTH) -> tuple[Optional[int], Optional[str], Optional[List]]:
     """
-    Run annotation with alignment-based algorithms (BWA, Minimap2, BLASTN), with
-    optional Prokka augmentation for protein-level matching.
+    Run annotation with an alignment-based algorithm (BWA, Minimap2, BLASTN) or
+    FlashText, with optional Prokka augmentation for protein-level matching.
 
     Pipeline:
+      step 2: Parts are read from the index's part store (feature_library)
       step 3: Index (cached by algorithm + library subset -> handled by IndexManager)
       step 4: Align query against index -> temp files (cleaned up after)
       step 4b (optional): Run Prokka, merge protein-level matches into the result set
@@ -441,10 +366,14 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
 
     Args:
         sbol_content: Target SBOL XML string (from user)
-        library_paths: Absolute paths to selected library files
+        feature_library: A StoreFeatureLibrary over the index's part store, of
+            this request's own: the parts its hits name are loaded into it, and
+            variants of them are made from those copies, never shared ones.
         exact_match: DNA-level — if True, require exact DNA matches; if False, allow ≥95% identity
-        algorithm: One of 'BWA', 'Minimap2', 'BLASTN'
+        algorithm: One of 'BWA', 'Minimap2', 'BLASTN', 'FlashText'
         index_prefix: Path prefix for the cached index files
+        fasta_path: The library FASTA the index was built from. FlashText matches
+            against it directly; the aligners use index_prefix instead.
         codon_matches: If True, also run Prokka and merge its matches (codon-aware annotation)
         include_hypothetical: When codon_matches=True with similar protein matching,
             include hits annotated as "hypothetical protein"
@@ -458,16 +387,6 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
             aligner hits, the Prokka pass and the annotator alike.
     """
     algo_normalized = algorithm.lower()
-
-    # step 2 — get FeatureLibrary
-    # Variants get created if (a) similar DNA match (DNA mismatch allowed),
-    # (b) similar protein match within Prokka, or (c) Prokka augmentation
-    # (synonymous codons can yield DNA-different matches).
-    # Variant creation needs a mutable doc, so use fresh copies in those cases.
-    if codon_matches or not exact_match or not protein_exact_match:
-        feature_library = library_cache.get_fresh_feature_library_for_subset(library_paths)
-    else:
-        feature_library = library_cache.get_feature_library_for_subset(library_paths)
 
     target_doc = sbol2.Document()
     try:
@@ -493,8 +412,8 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
     effective_is_circular = bool(target_cd is not None and (is_circular or sbol2.SO_CIRCULAR in target_cd.types))
     if effective_is_circular and target_cd is not None:
         target_length = len(target_seq)
-        max_feature_length = max(
-            (len(f.nucleotides) for f in feature_library.features), default=0)
+        # Read from the store's metadata; .features would load every part.
+        max_feature_length = feature_library.max_feature_length()
         overlap = max(0, min(max_feature_length - 1, target_length))
         if overlap > 0:
             query_seq = target_seq + target_seq[:overlap]
@@ -519,7 +438,18 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
             # identity threshold and NMS behave the same on every aligner.
             mapper_kwargs = {'pid_threshold': dna_identity_threshold,
                              'apply_nms': apply_nms}
-            if algo_normalized == 'bwa':
+            mapper = None
+            if algo_normalized == 'flashtext':
+                # No aligner and no index: the trie is built from the library
+                # FASTA the aligners index, as SYNBICT's -flashtext does. It only
+                # matches exactly and its matches never overlap, so the identity
+                # threshold and NMS don't apply.
+                if target_seq is None:
+                    return status.HTTP_400_BAD_REQUEST, 'The document has no sequence to annotate', None
+                inline_matches, rc_matches = _flashtext_matches(
+                    fasta_path, aligner_min_length,
+                    query_seq if query_seq is not None else target_seq)
+            elif algo_normalized == 'bwa':
                 output_path = os.path.join(tmp_dir, 'aligned.sam')
                 aligner = BwaAligner(index_prefix)
                 aligner.align(target_doc, output_path, exact_match, query_seq=query_seq)
@@ -537,7 +467,8 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
             else:
                 return status.HTTP_400_BAD_REQUEST, f'Algorithm {algorithm} not supported', None
 
-            inline_matches, rc_matches = mapper.extract_matches(aligner_min_length, exact_match, **mapper_kwargs)
+            if mapper is not None:
+                inline_matches, rc_matches = mapper.extract_matches(aligner_min_length, exact_match, **mapper_kwargs)
             # temp files cleaned up automatically when TemporaryDirectory exits
 
         # Exhaustive exact search for the short features the aligner cannot see.
@@ -565,7 +496,9 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
         # Prokka uses the protein-level exact-match flag, not the DNA-level one.
         if codon_matches:
             prokka_mode = _prokka_mode_for(protein_exact_match, include_hypothetical)
-            prokka_inline, prokka_rc = _run_prokka(target_doc, library_paths, prokka_mode, min_feature_length)
+            prokka_inline, prokka_rc = _run_prokka(target_doc, protein_fasta_path(index_prefix),
+                                                   feature_library.cds_id_map,
+                                                   prokka_mode, min_feature_length)
             prokka_mapper = ProkkaTableFeatureMapper()
             inline_matches = prokka_mapper.extend_list(inline_matches, prokka_inline)
             rc_matches = prokka_mapper.extend_list(rc_matches, prokka_rc)
@@ -608,9 +541,13 @@ def _prokka_mode_for(exact_match: bool, include_hypothetical: bool) -> str:
     else:
         return 'all'
 
-def _run_prokka(target_doc, library_paths, prokka_mode, min_feature_length):
+def _run_prokka(target_doc, protein_fasta_src, cds_id_map, prokka_mode, min_feature_length):
     """
     Run Prokka against the target SBOL doc and extract matches.
+
+    protein_fasta_src is the index's protein FASTA and cds_id_map its part
+    store's map from the CDS ids in it (CDS_000001, ...) back to parts; both
+    come from the same build, so they agree.
 
     Each call stages its protein database and writes Prokka's output in its own
     temporary directory, so concurrent users run in parallel. A SYNBICT that
@@ -620,7 +557,6 @@ def _run_prokka(target_doc, library_paths, prokka_mode, min_feature_length):
 
     Returns (inline_matches, rc_matches) for merging with the main aligner's results.
     """
-    protein_fasta_src = library_cache.get_protein_fasta_path(library_paths)
     with open(protein_fasta_src) as fasta:
         library_proteins = sum(1 for line in fasta if line.startswith(">"))
     # Prokka runs with --quiet, so without these two lines nothing in the log
@@ -636,13 +572,13 @@ def _run_prokka(target_doc, library_paths, prokka_mode, min_feature_length):
             ProkkaAligner(target_doc, output_dir=str(outdir),
                           database_path=database_path).align()
             inline, rc, cds_predicted = _parse_prokka_output(
-                outdir, library_paths, prokka_mode, min_feature_length)
+                outdir, cds_id_map, prokka_mode, min_feature_length)
     else:
         with _prokka_lock:
             shutil.copyfile(protein_fasta_src, os.path.abspath("./database_protein.fasta"))
             ProkkaAligner(target_doc).align()
             inline, rc, cds_predicted = _parse_prokka_output(
-                Path("PROKKA_SYNBICT"), library_paths, prokka_mode, min_feature_length)
+                Path("PROKKA_SYNBICT"), cds_id_map, prokka_mode, min_feature_length)
 
     logger.info("Prokka: finished in %.1fs, %d CDS predicted, %d inline / %d rc matches",
                 time.monotonic() - started, cds_predicted, len(inline), len(rc))
@@ -659,7 +595,7 @@ def _gff_cds_count(gff_path):
                 count += 1
     return count
 
-def _parse_prokka_output(outdir, library_paths, prokka_mode, min_feature_length):
+def _parse_prokka_output(outdir, cds_id_map, prokka_mode, min_feature_length):
     """Returns (inline_matches, rc_matches, number of CDS Prokka predicted)."""
     gff_path = outdir / "PROKKA_SYNBICT.gff"
     if not gff_path.exists():
@@ -682,52 +618,12 @@ def _parse_prokka_output(outdir, library_paths, prokka_mode, min_feature_length)
     final_df = ProkkaParser(gff_path, blast_path).parse_gff_and_blast()
 
     # Map BLASTP protein IDs (CDS_000001 etc.) back to library component identities
-    extractor = library_cache.get_feature_extractor_for_subset(library_paths)
-    final_df["ids_sequence"] = [
-        extractor.cds_id_map.get(pid) for pid in final_df['protein_id']
-    ]
+    final_df["ids_sequence"] = [cds_id_map.get(pid) for pid in final_df['protein_id']]
 
     inline, rc = ProkkaTableFeatureMapper().extract_matches(
         final_df, min_feature_length=min_feature_length, mode=prokka_mode
     )
     return inline, rc, cds_predicted
-
-def run_synbict(sbol_content: str, part_library_file_names: list[str],
-                min_feature_length: int = DEFAULT_MIN_FEATURE_LENGTH,
-                principal: str = None, session_token: str = None) -> tuple[Optional[int], Optional[str], Optional[str]]:
-    anno_lib_assoc = []
-
-    for part_lib_f_name in part_library_file_names:            
-        target_doc = sbol2.Document()
-        try:
-            target_doc.readString(sbol_content)
-        except Exception as e:
-            logger.error(f"Could not parse sbol_content: {e}", exc_info=True)
-            return status.HTTP_400_BAD_REQUEST, 'Could not parse sbol_content', None
-        else:
-            # Create a temporary file
-            with tempfile.NamedTemporaryFile(prefix="temp_", suffix=".txt", delete=False) as sbol_file_original:
-                # Write data to the temporary file (optional)
-                sbol_file_original.write(bytes(target_doc.writeString(), "utf-8"))
-
-                # Get the file name of the temporary file
-                sbol_file_name_original = sbol_file_original.name
-
-                # Once the 'with' block ends, the temporary file will be automatically deleted.
-
-                target_library = FeatureLibrary([target_doc])
-                # feature_library = FEATURE_LIBRARIES[0]
-                feature_library = create_feature_library(part_lib_f_name, principal=principal,
-                                                        session_token=session_token)
-                print(f"The key of feature library is {part_lib_f_name}")
-                annotater = FeatureAnnotater(feature_library, min_feature_length)
-                annotated_identities = annotater.annotate(target_library, MIN_TARGET_LENGTH, in_place=True)
-
-                # The pySBOL2 library hasn't implemented the necessary functionality to retrieve sequence annotations,
-                # so instead I'm serializing the document and grabbing the sequence annotations using the sbolgraph
-                # library in javascript in the front end
-                anno_lib_assoc.append([target_doc.writeString(), part_lib_f_name])
-    return None, None, anno_lib_assoc
 
 def find_similar_parts(top_level_uri):
     try:
@@ -990,44 +886,53 @@ def annotate_sequence():
     print(f"Running SYNBICT with algorithm={algorithm}, allow_similar_dna_matches={allow_similar_dna_matches}, allow_similar_matches={allow_similar_matches}, codon_matches={codon_matches}, include_hypothetical={include_hypothetical}, is_circular={is_circular}, dna_identity_threshold={dna_identity_threshold}, apply_nms={apply_nms}, min_feature_length={min_feature_length}...")
 
     try:
-        if algorithm == 'FlashText':
-            # use original flashtext-based method
-            error_code, error_message, anno_lib_assoc = run_synbict(sbol_content, part_library_file_names,
-                                                                     min_feature_length=min_feature_length,
-                                                                     principal=principal,
-                                                                     session_token=session_token)
-        else:
-            # resolve library names to absolute paths via LibraryCache
-            feature_libraries_dir = "./assets/synbict/feature-libraries"
-            library_paths, skipped = library_cache.resolve_library_paths(
-                part_library_file_names, library_dir=feature_libraries_dir,
-                session_token=session_token, principal=principal
-            )
+        # resolve library names to absolute paths via LibraryCache
+        feature_libraries_dir = "./assets/synbict/feature-libraries"
+        library_paths, skipped = library_cache.resolve_library_paths(
+            part_library_file_names, library_dir=feature_libraries_dir,
+            session_token=session_token, principal=principal
+        )
 
-            if not library_paths:
-                return {"sbol": sbol_content, "error_message": f"No libraries could be loaded for {algorithm}. Selected: {part_library_file_names}, unresolved: {skipped}"}, status.HTTP_400_BAD_REQUEST
+        if not library_paths:
+            return {"sbol": sbol_content, "error_message": f"No libraries could be loaded for {algorithm}. Selected: {part_library_file_names}, unresolved: {skipped}"}, status.HTTP_400_BAD_REQUEST
 
-            if skipped:
-                logger.warning(f"Could not resolve libraries (skipping): {skipped}")
+        if skipped:
+            logger.warning(f"Could not resolve libraries (skipping): {skipped}")
 
-            # steps 3-5 — build the index, then align + annotate against it.
-            # DNA aligner uses similar-DNA flag; Prokka uses similar-protein flag.
-            dna_exact_match = not allow_similar_dna_matches
-            protein_exact_match = not allow_similar_matches
-            # Pin first, then build. pin_index only needs the index *key*, which
-            # is derived from the algorithm and the library paths, so it can be
-            # taken before the index exists -- and taking it first leaves no
-            # window in which another request's create_index could rmtree this
-            # directory between us obtaining the paths and starting to read them.
-            with index_manager.pin_index(algorithm, library_paths):
-                index_prefix, fasta_path = index_manager.get_or_create_index(algorithm, library_paths)
+        # steps 3-5 — build the index, then align + annotate against it.
+        # DNA aligner uses similar-DNA flag; Prokka uses similar-protein flag.
+        dna_exact_match = not allow_similar_dna_matches
+        protein_exact_match = not allow_similar_matches
+        if algorithm.lower() == 'flashtext':
+            # FlashText only finds exact matches, and they never overlap. Pin
+            # the flags to match, so nothing suggests similar matching or NMS
+            # took effect.
+            dna_exact_match = True
+            apply_nms = False
+        # Pin first, then build. pin_index only needs the index *key*, which
+        # is derived from the algorithm and the library paths, so it can be
+        # taken before the index exists -- and taking it first leaves no
+        # window in which another request's create_index could rmtree this
+        # directory between us obtaining the paths and starting to read them.
+        with index_manager.pin_index(algorithm, library_paths):
+            index_prefix, fasta_path = index_manager.get_or_create_index(algorithm, library_paths)
+            # Parts come from the index's part store, not from the libraries
+            # parsed into memory: only the parts this run's hits name are
+            # loaded, into a working Document of this request's own. The store
+            # is read-only SQLite and is opened per request; the pin keeps its
+            # directory from being evicted while it is open.
+            store = PartStore(part_store_path(index_prefix))
+            try:
                 error_code, error_message, anno_lib_assoc = run_synbict_all(
-                    sbol_content, library_paths, dna_exact_match, algorithm, index_prefix,
+                    sbol_content, StoreFeatureLibrary(store), dna_exact_match, algorithm,
+                    index_prefix, fasta_path=fasta_path,
                     codon_matches=codon_matches, include_hypothetical=include_hypothetical,
                     protein_exact_match=protein_exact_match, is_circular=is_circular,
                     dna_identity_threshold=dna_identity_threshold, apply_nms=apply_nms,
                     min_feature_length=min_feature_length
                 )
+            finally:
+                store.close()
 
         if error_code:
             return {"sbol": sbol_content, "error_message": error_message}, error_code
@@ -1081,13 +986,12 @@ def import_library():
                          "objects, you may not have access to them."}, status.HTTP_400_BAD_REQUEST
 
     try:
-        # Parse once to confirm it is valid SBOL, then let it go. Building a
-        # FeatureLibrary here would hold the whole Document in RAM for a path only
-        # FlashText uses -- create_feature_library() builds it on first use.
+        # Parse once to confirm it is valid SBOL, then let it go. LibraryCache
+        # parses it again, under its own memory bounds, when a run first needs it.
         feature_doc = sbol2.Document()
         feature_doc.readString(text)
         del feature_doc
-        # Stage the SBOL on disk so BLASTN/BWA/Minimap2 can index it without a
+        # Stage the SBOL on disk so every algorithm can index it without a
         # second (anonymous, possibly failing) fetch. Filed under this caller's
         # partition when the collection is private.
         library_cache.cache_remote_library_content(collectionURL, text,
@@ -1111,9 +1015,7 @@ def check_library_cache():
     # Scoped to the caller's own partition. Answering for the global dict turned
     # this into an existence oracle: anyone could probe any URL and learn which
     # private collections other people had imported.
-    # Ask the disk cache, not the FlashText dict: the dict is now populated
-    # lazily, so an imported library is legitimately absent from it until a
-    # FlashText run needs it.
+    # The disk cache is where an imported library lives until a run needs it.
     _c, cached_path, _shared = library_cache._remote_cache_path(canonical, principal)
     return {"cached": cached_path.exists(), "url": canonical}
 
@@ -1130,25 +1032,15 @@ def remove_library():
     if identity.is_public(identity.canonical_url(collectionURL)):
         return {"response": "Removed from your list. Public libraries stay cached on the server for other users."}
 
-    # Only ever removes the caller's own entry. Previously any user could delete
-    # any library by naming its URL, evicting other people's imports.
-    key = _library_key(collectionURL, principal)
-    with _feature_libraries_lock:
-        present = key in FEATURE_LIBRARIES
-        if present:
-            del FEATURE_LIBRARIES[key]
-            _remote_library_order.pop(key, None)
-    # Drop the on-disk copy too. The FlashText dict is populated lazily now, so
-    # it is often empty for a library that is very much still cached on disk --
-    # deleting only the dict entry would leave the library usable.
-    if library_cache.forget_remote_library(collectionURL, principal=principal,
-                                           index_manager=index_manager):
-        present = True
+    # Only ever removes the caller's own entry -- forget_remote_library works in
+    # the caller's partition. Previously any user could delete any library by
+    # naming its URL, evicting other people's imports. It also drops the
+    # library's indexes, which takes its FlashText FASTA with them.
+    present = library_cache.forget_remote_library(collectionURL, principal=principal,
+                                                  index_manager=index_manager)
     if present:
         logger.info(f"Deleted library '{collectionURL}'.")
     else:
-        # Don't list FEATURE_LIBRARIES here: its keys include every user's
-        # private collection URLs, which have no business in the log.
         logger.warning(f"Attempted to delete library not in cache: '{collectionURL}'")
         return {"response": "Library does not exist"}
 
