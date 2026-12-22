@@ -24,7 +24,7 @@ import re, sys
 from sequences_to_features import load_sbol, FeatureLibrary, download_sequences
 from sequences_to_features.Annotator import SAMFeatureMapper, TableFeatureMapper, ProkkaTableFeatureMapper
 from sequences_to_features.FeatureAnnotatorBase import FeatureAnnotatorSimple
-from sequences_to_features.FeatureExtractor import FeatureExtractor
+from sequences_to_features.PartStore import PartStore, StoreFeatureLibrary
 from sequences_to_features import BwaAligner, Minimap2Aligner, BlastAligner, ProkkaAligner, ProkkaParser
 from sequences_to_features.ShortFeatureMatcher import ShortFeatureMatcher
 from sequences_to_features.FlashTextMatcher import FlashTextMatcher
@@ -61,7 +61,8 @@ _PROKKA_HAS_OUTPUT_DIR = "output_dir" in inspect.signature(ProkkaAligner.__init_
 import identity
 from library_cache import (
     init_cache, get_library_cache, get_index_manager,
-    start_cache_janitor, LibraryCache, IndexManager
+    start_cache_janitor, LibraryCache, IndexManager,
+    part_store_path, protein_fasta_path
 )
 
 # cache instances — initialized in setup(), used throughout the app
@@ -157,7 +158,7 @@ def setup():
     sbol2.Config.setOption('validate', True)
     sbol2.Config.setOption('sbol_typed_uris', False)
 
-    # steps 1-2 — initialize caching system, read XML → SBOL docs + FeatureLibraries (kept forever)
+    # step 1 — initialize the library and index caches
     global library_cache, index_manager
     library_cache, index_manager = init_cache(
         cache_dir="./.cache/seqimprove",
@@ -172,16 +173,12 @@ def setup():
     # library and its index forever.
     start_cache_janitor(library_cache, index_manager)
 
-    # preload all feature libraries: XML → SBOL Documents → FeatureLibraries (permanent)
+    # Register the shipped libraries. Nothing is parsed into memory: a run
+    # reads its parts from the part store its index build writes, so the
+    # libraries are only ever streamed, once per index.
     feature_libraries_dir = "./assets/synbict/feature-libraries"
-    print(f"Preloading libraries from {feature_libraries_dir}...")
+    print(f"Registering libraries from {feature_libraries_dir}...")
     library_cache.preload_libraries(feature_libraries_dir)
-
-    # The shipped libraries above are now fully parsed and marked protected in
-    # LibraryCache, so they are resident and exempt from the LRU -- that set has
-    # to be servable at any moment. Every algorithm, FlashText included, reads
-    # libraries through library_cache.get_feature_library_for_subset(); what
-    # stays lazy is the per-user imported libraries, which are unbounded in number.
     print(f"Available libraries: {library_cache.get_available_library_names()}")
 
 app = Flask(__name__) # app = Quart(__name__)
@@ -347,8 +344,9 @@ def clean_target_document(target_doc: sbol2.Document) -> sbol2.Document:
 
     return target_doc
 
-def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bool, algorithm: str,
-                    index_prefix: str, fasta_path: str = None, codon_matches: bool = False,
+def run_synbict_all(sbol_content: str, feature_library: StoreFeatureLibrary, exact_match: bool,
+                    algorithm: str, index_prefix: str, fasta_path: str = None,
+                    codon_matches: bool = False,
                     include_hypothetical: bool = False,
                     protein_exact_match: bool = True,
                     is_circular: bool = False,
@@ -360,6 +358,7 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
     FlashText, with optional Prokka augmentation for protein-level matching.
 
     Pipeline:
+      step 2: Parts are read from the index's part store (feature_library)
       step 3: Index (cached by algorithm + library subset -> handled by IndexManager)
       step 4: Align query against index -> temp files (cleaned up after)
       step 4b (optional): Run Prokka, merge protein-level matches into the result set
@@ -367,7 +366,9 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
 
     Args:
         sbol_content: Target SBOL XML string (from user)
-        library_paths: Absolute paths to selected library files
+        feature_library: A StoreFeatureLibrary over the index's part store, of
+            this request's own: the parts its hits name are loaded into it, and
+            variants of them are made from those copies, never shared ones.
         exact_match: DNA-level — if True, require exact DNA matches; if False, allow ≥95% identity
         algorithm: One of 'BWA', 'Minimap2', 'BLASTN', 'FlashText'
         index_prefix: Path prefix for the cached index files
@@ -386,16 +387,6 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
             aligner hits, the Prokka pass and the annotator alike.
     """
     algo_normalized = algorithm.lower()
-
-    # step 2 — get FeatureLibrary
-    # Variants get created if (a) similar DNA match (DNA mismatch allowed),
-    # (b) similar protein match within Prokka, or (c) Prokka augmentation
-    # (synonymous codons can yield DNA-different matches).
-    # Variant creation needs a mutable doc, so use fresh copies in those cases.
-    if codon_matches or not exact_match or not protein_exact_match:
-        feature_library = library_cache.get_fresh_feature_library_for_subset(library_paths)
-    else:
-        feature_library = library_cache.get_feature_library_for_subset(library_paths)
 
     target_doc = sbol2.Document()
     try:
@@ -421,8 +412,8 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
     effective_is_circular = bool(target_cd is not None and (is_circular or sbol2.SO_CIRCULAR in target_cd.types))
     if effective_is_circular and target_cd is not None:
         target_length = len(target_seq)
-        max_feature_length = max(
-            (len(f.nucleotides) for f in feature_library.features), default=0)
+        # Read from the store's metadata; .features would load every part.
+        max_feature_length = feature_library.max_feature_length()
         overlap = max(0, min(max_feature_length - 1, target_length))
         if overlap > 0:
             query_seq = target_seq + target_seq[:overlap]
@@ -505,7 +496,9 @@ def run_synbict_all(sbol_content: str, library_paths: list[str], exact_match: bo
         # Prokka uses the protein-level exact-match flag, not the DNA-level one.
         if codon_matches:
             prokka_mode = _prokka_mode_for(protein_exact_match, include_hypothetical)
-            prokka_inline, prokka_rc = _run_prokka(target_doc, library_paths, prokka_mode, min_feature_length)
+            prokka_inline, prokka_rc = _run_prokka(target_doc, protein_fasta_path(index_prefix),
+                                                   feature_library.cds_id_map,
+                                                   prokka_mode, min_feature_length)
             prokka_mapper = ProkkaTableFeatureMapper()
             inline_matches = prokka_mapper.extend_list(inline_matches, prokka_inline)
             rc_matches = prokka_mapper.extend_list(rc_matches, prokka_rc)
@@ -548,9 +541,13 @@ def _prokka_mode_for(exact_match: bool, include_hypothetical: bool) -> str:
     else:
         return 'all'
 
-def _run_prokka(target_doc, library_paths, prokka_mode, min_feature_length):
+def _run_prokka(target_doc, protein_fasta_src, cds_id_map, prokka_mode, min_feature_length):
     """
     Run Prokka against the target SBOL doc and extract matches.
+
+    protein_fasta_src is the index's protein FASTA and cds_id_map its part
+    store's map from the CDS ids in it (CDS_000001, ...) back to parts; both
+    come from the same build, so they agree.
 
     Each call stages its protein database and writes Prokka's output in its own
     temporary directory, so concurrent users run in parallel. A SYNBICT that
@@ -560,7 +557,6 @@ def _run_prokka(target_doc, library_paths, prokka_mode, min_feature_length):
 
     Returns (inline_matches, rc_matches) for merging with the main aligner's results.
     """
-    protein_fasta_src = library_cache.get_protein_fasta_path(library_paths)
     with open(protein_fasta_src) as fasta:
         library_proteins = sum(1 for line in fasta if line.startswith(">"))
     # Prokka runs with --quiet, so without these two lines nothing in the log
@@ -576,13 +572,13 @@ def _run_prokka(target_doc, library_paths, prokka_mode, min_feature_length):
             ProkkaAligner(target_doc, output_dir=str(outdir),
                           database_path=database_path).align()
             inline, rc, cds_predicted = _parse_prokka_output(
-                outdir, library_paths, prokka_mode, min_feature_length)
+                outdir, cds_id_map, prokka_mode, min_feature_length)
     else:
         with _prokka_lock:
             shutil.copyfile(protein_fasta_src, os.path.abspath("./database_protein.fasta"))
             ProkkaAligner(target_doc).align()
             inline, rc, cds_predicted = _parse_prokka_output(
-                Path("PROKKA_SYNBICT"), library_paths, prokka_mode, min_feature_length)
+                Path("PROKKA_SYNBICT"), cds_id_map, prokka_mode, min_feature_length)
 
     logger.info("Prokka: finished in %.1fs, %d CDS predicted, %d inline / %d rc matches",
                 time.monotonic() - started, cds_predicted, len(inline), len(rc))
@@ -599,7 +595,7 @@ def _gff_cds_count(gff_path):
                 count += 1
     return count
 
-def _parse_prokka_output(outdir, library_paths, prokka_mode, min_feature_length):
+def _parse_prokka_output(outdir, cds_id_map, prokka_mode, min_feature_length):
     """Returns (inline_matches, rc_matches, number of CDS Prokka predicted)."""
     gff_path = outdir / "PROKKA_SYNBICT.gff"
     if not gff_path.exists():
@@ -622,10 +618,7 @@ def _parse_prokka_output(outdir, library_paths, prokka_mode, min_feature_length)
     final_df = ProkkaParser(gff_path, blast_path).parse_gff_and_blast()
 
     # Map BLASTP protein IDs (CDS_000001 etc.) back to library component identities
-    extractor = library_cache.get_feature_extractor_for_subset(library_paths)
-    final_df["ids_sequence"] = [
-        extractor.cds_id_map.get(pid) for pid in final_df['protein_id']
-    ]
+    final_df["ids_sequence"] = [cds_id_map.get(pid) for pid in final_df['protein_id']]
 
     inline, rc = ProkkaTableFeatureMapper().extract_matches(
         final_df, min_feature_length=min_feature_length, mode=prokka_mode
@@ -912,8 +905,8 @@ def annotate_sequence():
         protein_exact_match = not allow_similar_matches
         if algorithm.lower() == 'flashtext':
             # FlashText only finds exact matches, and they never overlap. Pin
-            # the flags to match, so an exact run reads the shared (not a fresh)
-            # library and nothing suggests similar matching or NMS took effect.
+            # the flags to match, so nothing suggests similar matching or NMS
+            # took effect.
             dna_exact_match = True
             apply_nms = False
         # Pin first, then build. pin_index only needs the index *key*, which
@@ -923,14 +916,23 @@ def annotate_sequence():
         # directory between us obtaining the paths and starting to read them.
         with index_manager.pin_index(algorithm, library_paths):
             index_prefix, fasta_path = index_manager.get_or_create_index(algorithm, library_paths)
-            error_code, error_message, anno_lib_assoc = run_synbict_all(
-                sbol_content, library_paths, dna_exact_match, algorithm, index_prefix,
-                fasta_path=fasta_path,
-                codon_matches=codon_matches, include_hypothetical=include_hypothetical,
-                protein_exact_match=protein_exact_match, is_circular=is_circular,
-                dna_identity_threshold=dna_identity_threshold, apply_nms=apply_nms,
-                min_feature_length=min_feature_length
-            )
+            # Parts come from the index's part store, not from the libraries
+            # parsed into memory: only the parts this run's hits name are
+            # loaded, into a working Document of this request's own. The store
+            # is read-only SQLite and is opened per request; the pin keeps its
+            # directory from being evicted while it is open.
+            store = PartStore(part_store_path(index_prefix))
+            try:
+                error_code, error_message, anno_lib_assoc = run_synbict_all(
+                    sbol_content, StoreFeatureLibrary(store), dna_exact_match, algorithm,
+                    index_prefix, fasta_path=fasta_path,
+                    codon_matches=codon_matches, include_hypothetical=include_hypothetical,
+                    protein_exact_match=protein_exact_match, is_circular=is_circular,
+                    dna_identity_threshold=dna_identity_threshold, apply_nms=apply_nms,
+                    min_feature_length=min_feature_length
+                )
+            finally:
+                store.close()
 
         if error_code:
             return {"sbol": sbol_content, "error_message": error_message}, error_code

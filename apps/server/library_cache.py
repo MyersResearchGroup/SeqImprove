@@ -28,7 +28,9 @@ import sbol2
 import identity
 from sequences_to_features import FeatureLibrary
 from sequences_to_features.FeatureExtractor import FeatureExtractor
+from sequences_to_features.PartStore import PartStore
 from Bio import BiopythonWarning
+from lxml import etree
 
 # FeatureExtractor translates every library CDS, and any whose length is not a
 # multiple of three makes Biopython warn "Partial codon" -- several times per
@@ -102,6 +104,29 @@ REMOTE_FRESHNESS_SECONDS = int(os.environ.get("SEQIMPROVE_REMOTE_FRESHNESS_MINUT
 METADATA_FILE = "cache_metadata.json"
 
 
+# An index directory holds, next to the aligner's own files, what SYNBICT's
+# part-store pipeline (-bi) writes from the same libraries in one pass:
+#   <prefix>.fasta          library DNA: the aligners' index source, Minimap2's
+#                           reference and FlashText's whole index
+#   <prefix>.parts.sqlite   the part store annotation reads parts from
+#   <prefix>_protein.fasta  Prokka's protein database; its CDS ids are the ones
+#                           the store maps back to parts
+# The names are SYNBICT's, so its aligners find them where they expect.
+def part_store_path(index_prefix: str) -> str:
+    return index_prefix + ".parts.sqlite"
+
+
+def protein_fasta_path(index_prefix: str) -> str:
+    return index_prefix + "_protein.fasta"
+
+
+def library_build_paths(index_prefix: str) -> List[str]:
+    """The files of an index that depend only on its libraries, not on the
+    algorithm. Indexes over the same libraries share them (see create_index)."""
+    return [index_prefix + ".fasta", part_store_path(index_prefix),
+            protein_fasta_path(index_prefix)]
+
+
 @dataclass
 class LibraryInfo:
     """Metadata about a cached library."""
@@ -167,17 +192,18 @@ _SBOL_TOP_LEVELS = {
 
 class LibraryCache:
     """
-    Manages loading and caching of SBOL library documents.
+    Manages library files: shipped ones, SynBioHub downloads, content hashes.
 
-    Two-tier caching strategy:
-    - Tier 1 (permanent, in-memory): SBOL Documents, XML strings, FeatureLibraries
-      Loaded once at startup, never evicted. Used for indexing (read-only) and as
-      templates for fast fresh copies when annotation mutates docs.
-    - Tier 2 (per-subset): FeatureLibrary objects keyed by frozenset of library paths.
-      Reused for exact-match annotation where no mutation occurs.
+    Annotation does not parse libraries into memory. IndexManager streams the
+    library files into a SYNBICT part store, and each request reads only the
+    parts its hits name from that store (see app.py). So startup, imports and
+    downloads only check a file is readable and has parts; nothing here holds a
+    pySBOL2 Document for a run.
 
-    For similar-match annotation (which mutates library docs via variant creation),
-    fresh Document copies are created from cached XML strings — no disk I/O needed.
+    The Document and FeatureLibrary caches below (get_document,
+    get_feature_library, get_feature_library_for_subset and their LRU pools)
+    are what annotation read before the part store. Nothing on the request
+    path calls them now; they stay bounded the same way if something does.
     """
 
     def __init__(self, cache_dir: str = DEFAULT_CACHE_DIR):
@@ -207,6 +233,8 @@ class LibraryCache:
         # built from the previous content.
         self._index_manager = None
         self._hashes: Dict[str, str] = {}  # abs_path -> content_hash
+        # abs_path -> (mtime_ns, size) of the file last found well-formed
+        self._checked_files: Dict[str, Tuple[int, int]] = {}
         # Hash of the bytes actually parsed into _documents / _feature_libraries.
         # Kept separate from _metadata because get_library_hash() refreshes the
         # metadata entry as a side effect -- comparing against that could never
@@ -399,6 +427,29 @@ class LibraryCache:
 
             return content_hash
 
+    def _check_library_file(self, file_path: str) -> None:
+        """Raise unless the file is well-formed XML, and record it as used.
+
+        What the download and import paths used to learn by parsing the file
+        into a cached pySBOL2 Document, without keeping one: lxml's tree is
+        freed on return. A file is parsed again only once it has changed, so a
+        cached download is not re-read on every request. A library with no
+        parts passes: the index build reports that with a message saying why
+        it happens. Hashing the file records its metadata entry and last use,
+        which the janitor ages downloads by; get_document used to do that as a
+        side effect.
+        """
+        abs_path = os.path.abspath(file_path)
+        stat = os.stat(abs_path)
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        with self._lock:
+            checked = self._checked_files.get(abs_path) == stamp
+        if not checked:
+            etree.parse(abs_path, etree.XMLParser(resolve_entities=False, no_network=True))
+            with self._lock:
+                self._checked_files[abs_path] = stamp
+        self.get_library_hash(abs_path)
+
     def get_document(self, file_path: str, force_reload: bool = False) -> sbol2.Document:
         """
         Get an SBOL Document for a library file (permanently cached).
@@ -579,41 +630,6 @@ class LibraryCache:
     def get_fresh_documents_for_libraries(self, file_paths: List[str]) -> List[sbol2.Document]:
         """Get fresh (mutable) copies of documents from in-memory XML cache."""
         return [self.get_fresh_document(fp) for fp in file_paths]
-
-    def get_feature_extractor_for_subset(self, file_paths: List[str]) -> FeatureExtractor:
-        """
-        Build a FeatureExtractor over the given libraries.
-
-        Used by Prokka annotation, which needs FeatureExtractor.cds_id_map to
-        translate BLASTP protein hit IDs (CDS_000001 etc.) back to library
-        component identities.
-        """
-        docs = self.get_documents_for_libraries(file_paths)
-        return FeatureExtractor(docs)
-
-    def get_protein_fasta_path(self, file_paths: List[str]) -> str:
-        """
-        Get path to a cached protein FASTA built from the given libraries.
-
-        Prokka requires a protein database file as input (--proteins). The FASTA
-        is keyed by the combined hash of library contents — same library subset
-        reuses the same file.
-        """
-        sorted_paths = sorted(os.path.abspath(p) for p in file_paths)
-        library_hashes = [self.get_library_hash(p) for p in sorted_paths]
-        subset_hash = hashlib.sha256(":".join(library_hashes).encode('utf-8')).hexdigest()[:16]
-
-        protein_dir = self.cache_dir / "protein"
-        protein_path = protein_dir / f"{subset_hash}.fasta"
-
-        with self._lock:
-            if protein_path.exists():
-                return str(protein_path.resolve())
-
-            protein_dir.mkdir(parents=True, exist_ok=True)
-            extractor = self.get_feature_extractor_for_subset(sorted_paths)
-            extractor.write_protein_fasta(str(protein_path))
-            return str(protein_path.resolve())
 
     def _prune_remote_files(self) -> None:
         """Keep <cache>/remote from growing forever.
@@ -806,14 +822,10 @@ class LibraryCache:
             self._refresh_if_stale(canonical, cached_path, session_token)
 
         with self._lock:
-            # already loaded into permanent cache
-            if abs_path in self._documents and not force_refresh:
-                return abs_path
-
-            # disk file exists but not loaded — load it
+            # A copy on disk is all an index build needs; check it is readable.
             if cached_path.exists() and not force_refresh:
                 try:
-                    self.get_document(abs_path)
+                    self._check_library_file(abs_path)
                     return abs_path
                 except Exception as e:
                     print(f"Warning: cached remote library at {abs_path} unreadable ({e}), refetching")
@@ -835,7 +847,7 @@ class LibraryCache:
                 return None
 
             try:
-                self.get_document(abs_path)
+                self._check_library_file(abs_path)
                 print(f"Materialized remote library '{canonical}' -> {abs_path}")
                 return abs_path
             except Exception as e:
@@ -981,7 +993,7 @@ class LibraryCache:
                 return None
 
             try:
-                self.get_document(abs_path)
+                self._check_library_file(abs_path)
                 print(f"Cached imported library '{canonical}' -> {abs_path}")
                 return abs_path
             except Exception as e:
@@ -1087,10 +1099,12 @@ class LibraryCache:
 
     def preload_libraries(self, library_dir: str):
         """
-        Preload all libraries from a directory into permanent cache (step 1).
+        Register the shipped libraries (step 1): mark them protected and map
+        their file names to paths for selection by name.
 
-        Loads XML -> SBOL Documents, caches XML strings, and builds the
-        name-to-path map for library selection by name.
+        Nothing is parsed into memory. Annotation reads parts from the part
+        store an index build writes, so a resident Document per shipped
+        library -- about 18x its XML -- bought nothing.
         """
         lib_path = Path(library_dir)
         if not lib_path.exists():
@@ -1102,15 +1116,12 @@ class LibraryCache:
                 # Mark protected BEFORE loading so the LRU never counts these.
                 with self._lock:
                     self._protected.add(abs_path)
-                self.get_document(abs_path)
-                # Build the FeatureLibrary too, not just the Document: this is
-                # the shipped set, expected to be ready to serve immediately.
-                self.get_feature_library(abs_path)
+                self._check_library_file(abs_path)
                 # build name -> path map for selection by name
                 self._library_name_map[xml_file.name] = abs_path
-                print(f"Preloaded library: {xml_file.name}")
+                print(f"Registered library: {xml_file.name}")
             except Exception as e:
-                print(f"Warning: Could not preload {xml_file}: {e}")
+                print(f"Warning: Could not register {xml_file}: {e}")
 
     def clear_cache(self):
         """Clear all in-memory caches."""
@@ -1132,6 +1143,9 @@ class IndexManager:
     - LRU eviction when max capacity reached
     - Support for BWA, Minimap2, and BLASTN indexes, and the bare library FASTA
       that FlashText builds its trie from
+    - Every index directory also holds the part store and protein FASTA its
+      libraries stream into (see part_store_path), which is what annotation
+      and Prokka read instead of the parsed libraries
     """
 
     # index file extensions for each algorithm (only required files)
@@ -1269,12 +1283,15 @@ class IndexManager:
 
             required = [Path(str(index_prefix) + ext) for ext in extensions]
             # Every index directory holds the FASTA it was built from, at
-            # <index_prefix>.fasta. Minimap2 aligns against it (the .mmi can't
-            # take the short -k/-w seeds) and it is all FlashText reads, so a
-            # missing one makes the index incomplete. An index cached before
-            # the FASTA moved here from library.fasta fails this check and is
-            # rebuilt once.
-            required.append(Path(str(index_prefix) + ".fasta"))
+            # <index_prefix>.fasta: Minimap2 aligns against it (the .mmi can't
+            # take the short -k/-w seeds) and it is all FlashText reads. It also
+            # holds the part store annotation reads parts from and the protein
+            # FASTA Prokka searches. A directory missing any of them is
+            # incomplete; one cached before they were written there fails this
+            # check and is rebuilt once.
+            required += [Path(str(index_prefix) + ".fasta"),
+                         Path(part_store_path(str(index_prefix))),
+                         Path(protein_fasta_path(str(index_prefix)))]
             for path in required:
                 if not path.exists():
                     # index is incomplete, remove metadata
@@ -1355,8 +1372,9 @@ class IndexManager:
         If an index already exists and is valid, returns the existing paths.
         Otherwise, creates a new index (evicting oldest if at capacity).
 
-        The expensive part -- writing the FASTA and shelling out to
-        makeblastdb/bwa index -- runs OUTSIDE the cache lock, in a scratch
+        The expensive part -- streaming the libraries into the part store and
+        FASTA files, and shelling out to makeblastdb/bwa index -- runs OUTSIDE
+        the cache lock, in a scratch
         directory, and the finished index is moved into place under the lock.
         Building under the lock meant one user's index build froze every cache
         operation server-wide (other users' hash lookups, document reads, index
@@ -1394,17 +1412,25 @@ class IndexManager:
                 staged_prefix = str(staging_dir / "index")
                 staged_fasta = staged_prefix + ".fasta"
 
-                # Reading the library documents needs the cache lock; building
-                # does not.
                 with self._lock:
-                    library_docs = self.library_cache.get_documents_for_libraries(library_paths)
                     library_hashes = [
                         self.library_cache.get_library_hash(p)
                         for p in sorted(library_paths)
                     ]
 
-                extractor = FeatureExtractor(library_docs)
-                extractor.write_fasta(staged_fasta)
+                # The FASTA files and the part store depend only on the
+                # libraries, so an index over the same libraries for another
+                # algorithm already has them: link those in rather than
+                # building them again. Otherwise build them -- SYNBICT's -bi:
+                # stream the library XML once with lxml into the part store,
+                # writing the DNA and protein FASTA files in the same pass. No
+                # pySBOL2 Document is built, so a build costs a few MB however
+                # large the libraries are, and the FASTA records, the store's
+                # parts and Prokka's CDS ids all agree.
+                if not self._link_library_build(library_hashes, index_key, staged_prefix):
+                    PartStore.build(sorted(os.path.abspath(p) for p in library_paths),
+                                    part_store_path(staged_prefix), staged_fasta,
+                                    protein_fasta_path(staged_prefix))
 
                 # An empty FASTA makes makeblastdb (and bwa/minimap2) fail with a
                 # bare non-zero exit status, which surfaces to the user as an
@@ -1433,7 +1459,7 @@ class IndexManager:
                 # builds its trie from the FASTA at run time, so the FASTA
                 # written above is its whole index.
                 if tool_name != 'flashtext':
-                    extractor.build_index(staged_fasta, staged_prefix, tool_name)
+                    FeatureExtractor.build_index(staged_fasta, staged_prefix, tool_name)
 
                 # Publish: evict if needed, then move the finished index in.
                 with self._lock:
@@ -1465,6 +1491,39 @@ class IndexManager:
             finally:
                 if staging_dir is not None:
                     shutil.rmtree(str(staging_dir), ignore_errors=True)
+
+    def _link_library_build(self, library_hashes: List[str], index_key: str,
+                            staged_prefix: str) -> bool:
+        """Hard-link another index's library files (library_build_paths) to
+        staged_prefix, if an index over the same libraries has them.
+
+        Safe to share because nothing writes these files once an index is
+        published, and a hard link keeps them alive however the indexes are
+        evicted: they are freed when the last index using them goes, so
+        eviction, pinning and the janitor need no change. Returns False --
+        and leaves nothing behind -- if there is no such index, or it is
+        evicted mid-link, or the filesystem refuses hard links; the caller
+        then builds them.
+        """
+        with self._lock:
+            sources = [info.index_path for key, info in self._metadata.indexes.items()
+                       if key != index_key and info.library_hashes == library_hashes]
+        for source_prefix in sources:
+            linked = []
+            try:
+                for src, dst in zip(library_build_paths(source_prefix),
+                                    library_build_paths(staged_prefix)):
+                    os.link(src, dst)
+                    linked.append(dst)
+                print(f"Index {index_key}: sharing the part store of {source_prefix}")
+                return True
+            except OSError:
+                for path in linked:
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+        return False
 
     def get_or_create_index(self, algorithm: str, library_paths: List[str]) -> Tuple[str, str]:
         """
