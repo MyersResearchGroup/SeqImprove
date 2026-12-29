@@ -13,6 +13,7 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
+from types import SimpleNamespace
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s [%(levelname)s] %(message)s')
 logger = logging.getLogger(__name__)
@@ -62,51 +63,73 @@ import identity
 from library_cache import (
     init_cache, get_library_cache, get_index_manager,
     start_cache_janitor, LibraryCache, IndexManager,
-    part_store_path, protein_fasta_path
+    part_store_path, protein_fasta_path, flashtext_fasta_paths
 )
 
 # cache instances — initialized in setup(), used throughout the app
 library_cache: LibraryCache = None
 index_manager: IndexManager = None
 
-# FlashText matchers, one per library FASTA. part-store's FlashText is a matcher
-# like the aligners: it builds a keyword trie from the library FASTA that the
-# IndexManager writes, and its matches go through FeatureAnnotatorSimple with
-# the aligners' (SYNBICT2's FeatureAnnotater, which loaded the whole library
-# into a trie inside the annotator, is gone). SYNBICT's own get_matcher() can't
-# be used here: it keeps one global slot it clears on every new key, and a
-# matcher writes each run's results to its own attributes, so on this
-# multi-threaded server two runs at once would mix their matches. Each entry
-# here has its own lock, and the cache is small because a trie costs a few
-# hundred bytes per library base. Override the cap with
-# SEQIMPROVE_MAX_FLASHTEXT_MATCHERS.
+# FlashText matchers, one set per FlashText index: a trie per library, built
+# from the per-library FASTA files the IndexManager writes. One trie over every
+# library would report only one of two parts from different libraries that
+# overlap, since FlashText takes the longest keyword at each position and
+# resumes after it; per-library tries find both, as running FlashText once per
+# library always did. part-store's FlashText is a matcher like the aligners, and
+# its matches go through FeatureAnnotatorSimple with theirs. SYNBICT's own
+# get_matcher() can't be used here: it keeps one global slot it clears on every
+# new key, and a matcher writes each run's results to its own attributes, so on
+# this multi-threaded server two runs at once would mix their matches. Each
+# entry here has its own lock, and the cache is small because a trie costs a
+# few hundred bytes per library base. Override the cap with
+# SEQIMPROVE_MAX_FLASHTEXT_MATCHERS (counted in indexes, not libraries).
 MAX_FLASHTEXT_MATCHERS = int(os.environ.get("SEQIMPROVE_MAX_FLASHTEXT_MATCHERS", "2"))
 _flashtext_matchers: "OrderedDict[tuple, tuple]" = OrderedDict()
 _flashtext_matchers_lock = threading.Lock()
 
 
-def _flashtext_matches(fasta_path: str, min_feature_length: int, sequence: str):
-    """(inline_matches, rc_matches) for ``sequence`` against the library FASTA."""
-    stat = os.stat(fasta_path)
-    key = (os.path.abspath(fasta_path), stat.st_mtime_ns, stat.st_size, min_feature_length)
+def _flashtext_matchers_for(fasta_paths: List[str], min_feature_length: int):
+    """(matchers, lock) for these per-library FASTA files, from the cache."""
+    stamps = []
+    for path in fasta_paths:
+        stat = os.stat(path)
+        stamps.append((os.path.abspath(path), stat.st_mtime_ns, stat.st_size))
+    key = (tuple(stamps), min_feature_length)
     with _flashtext_matchers_lock:
         entry = _flashtext_matchers.get(key)
         if entry is not None:
             _flashtext_matchers.move_to_end(key)
     if entry is None:
-        # Built outside the cache lock so one library's build doesn't hold up
-        # runs against another. Two requests for the same new library may both
+        # Built outside the cache lock so one index's build doesn't hold up
+        # runs against another. Two requests for the same new index may both
         # build it; setdefault keeps the first and the second is discarded.
-        built = (FlashTextMatcher(fasta_path, min_feature_length), threading.Lock())
+        built = ([FlashTextMatcher(path, min_feature_length) for path in fasta_paths],
+                 threading.Lock())
         with _flashtext_matchers_lock:
             entry = _flashtext_matchers.setdefault(key, built)
             _flashtext_matchers.move_to_end(key)
             while len(_flashtext_matchers) > MAX_FLASHTEXT_MATCHERS:
                 _flashtext_matchers.popitem(last=False)
-    matcher, lock = entry
+    return entry
+
+
+def _flashtext_matches(fasta_paths: List[str], min_feature_length: int, sequence: str):
+    """(inline_matches, rc_matches) for ``sequence``, each library's trie's
+    matches together. A part in two of the libraries is matched by both tries;
+    it is reported once."""
+    matchers, lock = _flashtext_matchers_for(fasta_paths, min_feature_length)
+    inline_matches, rc_matches = [], []
+    seen = (set(), set())
     with lock:
-        inline_matches, rc_matches = matcher.extract_matches(sequence)
-    # extract_matches assigns fresh lists on each call, so these stay ours.
+        for matcher in matchers:
+            # extract_matches assigns fresh lists on each call, so these stay ours.
+            found = matcher.extract_matches(sequence)
+            for matches, merged, keys in zip(found, (inline_matches, rc_matches), seen):
+                for features, start, end in matches:
+                    features = [f for f in features if (f.identity, start, end) not in keys]
+                    if features:
+                        keys.update((f.identity, start, end) for f in features)
+                        merged.append((features, start, end))
     return inline_matches, rc_matches
 
 
@@ -345,7 +368,7 @@ def clean_target_document(target_doc: sbol2.Document) -> sbol2.Document:
     return target_doc
 
 def run_synbict_all(sbol_content: str, feature_library: StoreFeatureLibrary, exact_match: bool,
-                    algorithm: str, index_prefix: str, fasta_path: str = None,
+                    algorithm: str, index_prefix: str, fasta_paths: Optional[List[str]] = None,
                     codon_matches: bool = False,
                     include_hypothetical: bool = False,
                     protein_exact_match: bool = True,
@@ -356,6 +379,10 @@ def run_synbict_all(sbol_content: str, feature_library: StoreFeatureLibrary, exa
     """
     Run annotation with an alignment-based algorithm (BWA, Minimap2, BLASTN) or
     FlashText, with optional Prokka augmentation for protein-level matching.
+
+    The aligners annotate the document's one design, after
+    clean_target_document. FlashText annotates every design in the document as
+    it came (_annotation_targets).
 
     Pipeline:
       step 2: Parts are read from the index's part store (feature_library)
@@ -372,8 +399,8 @@ def run_synbict_all(sbol_content: str, feature_library: StoreFeatureLibrary, exa
         exact_match: DNA-level — if True, require exact DNA matches; if False, allow ≥95% identity
         algorithm: One of 'BWA', 'Minimap2', 'BLASTN', 'FlashText'
         index_prefix: Path prefix for the cached index files
-        fasta_path: The library FASTA the index was built from. FlashText matches
-            against it directly; the aligners use index_prefix instead.
+        fasta_paths: FlashText's per-library FASTA files (flashtext_fasta_paths);
+            it builds a trie from each. The aligners use index_prefix instead.
         codon_matches: If True, also run Prokka and merge its matches (codon-aware annotation)
         include_hypothetical: When codon_matches=True with similar protein matching,
             include hits annotated as "hypothetical protein"
@@ -387,6 +414,9 @@ def run_synbict_all(sbol_content: str, feature_library: StoreFeatureLibrary, exa
             aligner hits, the Prokka pass and the annotator alike.
     """
     algo_normalized = algorithm.lower()
+    if algo_normalized not in ('flashtext', 'bwa', 'minimap2', 'blastn'):
+        return status.HTTP_400_BAD_REQUEST, f'Algorithm {algorithm} not supported', None
+    is_flashtext = algo_normalized == 'flashtext'
 
     target_doc = sbol2.Document()
     try:
@@ -394,33 +424,21 @@ def run_synbict_all(sbol_content: str, feature_library: StoreFeatureLibrary, exa
     except Exception as e:
         return status.HTTP_400_BAD_REQUEST, f'Could not parse sbol_content: {e}', None
 
-    # clean the target document to remove existing annotations from previous runs
-    target_doc = clean_target_document(target_doc)
-
-    # Circular-target support (SYNBICT2 API): if the user marked the sequence
-    # circular OR the SBOL ComponentDefinition is typed SO_CIRCULAR, append a
-    # prefix the length of the longest feature so origin-spanning hits align
-    # as one contiguous block. After mapping, normalize_circular_matches drops
-    # duplicate hits in the overlap and rewrites end coords > target_length so
-    # the annotator emits a two-Range (wrap-around) SequenceAnnotation.
-    from sequences_to_features.sbol_utils import sbol_sequence
-
-    query_seq = None
-    target_length = None
-    target_cd = target_doc.componentDefinitions[0] if len(target_doc.componentDefinitions) else None
-    target_seq = sbol_sequence(target_doc) if target_cd is not None else None
-    effective_is_circular = bool(target_cd is not None and (is_circular or sbol2.SO_CIRCULAR in target_cd.types))
-    if effective_is_circular and target_cd is not None:
-        target_length = len(target_seq)
-        # Read from the store's metadata; .features would load every part.
-        max_feature_length = feature_library.max_feature_length()
-        overlap = max(0, min(max_feature_length - 1, target_length))
-        if overlap > 0:
-            query_seq = target_seq + target_seq[:overlap]
-        # Persist the topology on the doc so downstream annotators preserve it.
-        if sbol2.SO_CIRCULAR not in target_cd.types:
-            target_cd.types = target_cd.types + [sbol2.SO_CIRCULAR]
-        logger.info(f"Annotating {target_cd.displayId} as circular (origin overlap {overlap} bp)")
+    if is_flashtext:
+        # FlashText annotates the document as it came, as it did when it ran
+        # SYNBICT2's FeatureAnnotater: nothing in it is removed, so annotations
+        # the file already had are kept, and every design in it is annotated,
+        # not just the first. A document with no sequence comes back as it was.
+        targets = _annotation_targets(target_doc)
+        if not targets:
+            return None, None, [[target_doc.writeString(), "All_Libraries"]]
+    else:
+        # clean the target document to remove existing annotations from previous runs
+        target_doc = clean_target_document(target_doc)
+        target_cd = target_doc.componentDefinitions[0] if len(target_doc.componentDefinitions) else None
+        targets = [target_cd] if target_cd is not None and _target_sequence(target_doc, target_cd) else []
+        if not targets:
+            return status.HTTP_400_BAD_REQUEST, 'The document has no sequence to annotate', None
 
     # Seed-based aligners cannot report a match shorter than ~14 bp against a
     # plasmid-length query, so SYNBICT's curate() splits the search: the aligner
@@ -432,99 +450,236 @@ def run_synbict_all(sbol_content: str, feature_library: StoreFeatureLibrary, exa
     aligner_min_length = max(min_feature_length, SHORT_FEATURE_MAX_LENGTH + 1)
 
     try:
-        # step 4 — align query to temp directory (not index cache dir)
-        with tempfile.TemporaryDirectory(prefix="seqimprove_align_") as tmp_dir:
-            # Both mappers accept these -- SAMFeatureMapper gained them so the
-            # identity threshold and NMS behave the same on every aligner.
-            mapper_kwargs = {'pid_threshold': dna_identity_threshold,
-                             'apply_nms': apply_nms}
-            mapper = None
-            if algo_normalized == 'flashtext':
-                # No aligner and no index: the trie is built from the library
-                # FASTA the aligners index, as SYNBICT's -flashtext does. It only
-                # matches exactly and its matches never overlap, so the identity
-                # threshold and NMS don't apply.
-                if target_seq is None:
-                    return status.HTTP_400_BAD_REQUEST, 'The document has no sequence to annotate', None
-                inline_matches, rc_matches = _flashtext_matches(
-                    fasta_path, aligner_min_length,
-                    query_seq if query_seq is not None else target_seq)
-            elif algo_normalized == 'bwa':
-                output_path = os.path.join(tmp_dir, 'aligned.sam')
-                aligner = BwaAligner(index_prefix)
-                aligner.align(target_doc, output_path, exact_match, query_seq=query_seq)
-                mapper = SAMFeatureMapper(output_path)
-            elif algo_normalized == 'minimap2':
-                output_path = os.path.join(tmp_dir, 'aligned.sam')
-                aligner = Minimap2Aligner(index_prefix)
-                aligner.align(target_doc, output_path, exact_match, query_seq=query_seq)
-                mapper = SAMFeatureMapper(output_path)
-            elif algo_normalized == 'blastn':
-                output_path = os.path.join(tmp_dir, 'aligned.txt')
-                aligner = BlastAligner(index_prefix)
-                aligner.align(target_doc, output_path, exact_match, query_seq=query_seq)
-                mapper = TableFeatureMapper(output_path)
-            else:
-                return status.HTTP_400_BAD_REQUEST, f'Algorithm {algorithm} not supported', None
-
-            if mapper is not None:
-                inline_matches, rc_matches = mapper.extract_matches(aligner_min_length, exact_match, **mapper_kwargs)
-            # temp files cleaned up automatically when TemporaryDirectory exits
-
-        # Exhaustive exact search for the short features the aligner cannot see.
-        # Always exact, in both orientations -- approximate matching of a <14 bp
-        # motif is not specific enough to be useful.
-        if min_feature_length <= SHORT_FEATURE_MAX_LENGTH and target_seq is not None:
-            short_matcher = ShortFeatureMatcher(feature_library,
-                                                min_length=min_feature_length,
-                                                max_length=SHORT_FEATURE_MAX_LENGTH)
-            short_query = query_seq if query_seq is not None else target_seq
-            short_inline, short_rc = short_matcher.extract_matches(short_query)
-            inline_matches = inline_matches + short_inline
-            rc_matches = rc_matches + short_rc
-            logger.info("Short-feature pass (%s-%s bp) added %s inline / %s rc matches",
-                        min_feature_length, SHORT_FEATURE_MAX_LENGTH,
-                        len(short_inline), len(short_rc))
-
-        # Normalize origin-spanning hits back into the circular reference frame.
-        if effective_is_circular and query_seq is not None:
-            from sequences_to_features.sequences_to_features import normalize_circular_matches
-            inline_matches = normalize_circular_matches(inline_matches, target_length)
-            rc_matches = normalize_circular_matches(rc_matches, target_length)
-
-        # step 4b — optional Prokka augmentation (codon-aware protein matching).
-        # Prokka uses the protein-level exact-match flag, not the DNA-level one.
-        if codon_matches:
-            prokka_mode = _prokka_mode_for(protein_exact_match, include_hypothetical)
-            prokka_inline, prokka_rc = _run_prokka(target_doc, protein_fasta_path(index_prefix),
-                                                   feature_library.cds_id_map,
-                                                   prokka_mode, min_feature_length)
-            prokka_mapper = ProkkaTableFeatureMapper()
-            inline_matches = prokka_mapper.extend_list(inline_matches, prokka_inline)
-            rc_matches = prokka_mapper.extend_list(rc_matches, prokka_rc)
-
-        # step 5 — parse alignment into SBOL annotations
-        annotator = FeatureAnnotatorSimple(feature_library, inline_matches, rc_matches)
+        # Built before any target is annotated: annotating copies the matched
+        # library parts into the document, and those are not targets.
         target_library = FeatureLibrary([target_doc])
         output_library = FeatureLibrary([])
+        for target_cd in targets:
+            target_seq = _target_sequence(target_doc, target_cd)
+            inline_matches, rc_matches = _target_matches(
+                target_cd, target_seq, feature_library, algo_normalized, exact_match,
+                index_prefix, fasta_paths, aligner_min_length, codon_matches,
+                include_hypothetical, protein_exact_match, is_circular,
+                dna_identity_threshold, apply_nms, min_feature_length)
 
-        # 4th positional arg is min_target_length, not min_feature_length -- it
-        # gates the target sequence, not the library features. Passing
-        # min_feature_length here worked only because plasmids always clear it.
-        # in_place=False is what makes FeatureAnnotatorBase.annotate() set
-        # copy_definitions, so the matched library ComponentDefinitions (and their
-        # Sequences) are copied into the document instead of being left as
-        # references to SynBioHub URIs that aren't in the file. Without it the
-        # exported SBOL has dangling component->definition references and readers
-        # that resolve them -- SBOLCanvas -- fail on it. `in_place` has no other
-        # effect in annotate(); annotations still go into this same target_doc.
-        annotator.annotate(inline_matches, rc_matches, target_library, MIN_TARGET_LENGTH,
-                         in_place=False, output_library=output_library, output_matches=False)
+            # step 5 — parse alignment into SBOL annotations
+            annotator = FeatureAnnotatorSimple(feature_library, inline_matches, rc_matches)
+            existing = {anno.identity: _annotation_signature(target_cd, anno)
+                        for anno in target_cd.sequenceAnnotations}
+
+            # 4th positional arg is min_target_length, not min_feature_length -- it
+            # gates the target sequence, not the library features. Passing
+            # min_feature_length here worked only because plasmids always clear it.
+            # in_place=False is what makes FeatureAnnotatorBase.annotate() set
+            # copy_definitions, so the matched library ComponentDefinitions (and their
+            # Sequences) are copied into the document instead of being left as
+            # references to SynBioHub URIs that aren't in the file. Without it the
+            # exported SBOL has dangling component->definition references and readers
+            # that resolve them -- SBOLCanvas -- fail on it. `in_place` has no other
+            # effect in annotate(); annotations still go into this same target_doc.
+            annotator.annotate(inline_matches, rc_matches,
+                               _OneTarget(target_library, target_cd.identity),
+                               MIN_TARGET_LENGTH, in_place=False,
+                               output_library=output_library, output_matches=False)
+            _drop_repeated_annotations(target_doc.getComponentDefinition(target_cd.identity),
+                                       existing)
 
         return None, None, [[target_doc.writeString(), "All_Libraries"]]
 
     except Exception as e:
         return status.HTTP_500_INTERNAL_SERVER_ERROR, f'Error during annotation: {str(e)}', None
+
+
+def _target_sequence(doc: sbol2.Document, definition) -> Optional[str]:
+    """The nucleotides of a ComponentDefinition's first Sequence, or None if it
+    has none in the document."""
+    if not definition.sequences:
+        return None
+    try:
+        return doc.getSequence(definition.sequences[0]).elements or None
+    except Exception:
+        return None
+
+
+def _annotation_targets(doc: sbol2.Document) -> list:
+    """The designs FlashText annotates: every ComponentDefinition with a
+    sequence that no other one in the document uses as a part.
+
+    A part an earlier run copied into the document is the definition of one
+    of the design's Components, so it is not a target; nor is a _vN variant
+    SYNBICT made of one.
+    """
+    referenced = {comp.definition
+                  for comp_def in doc.componentDefinitions
+                  for comp in comp_def.components}
+    return [comp_def for comp_def in doc.componentDefinitions
+            if comp_def.identity not in referenced
+            and not re.search(r'_v\d+', comp_def.displayId)
+            and _target_sequence(doc, comp_def)]
+
+
+def _annotation_signature(definition, anno):
+    """What a part annotation says -- the part, and where on which strand --
+    or None for one that names no part."""
+    if not anno.component:
+        return None
+    try:
+        part = definition.components.get(anno.component).definition
+    except Exception:
+        return None
+    ranges = sorted((getattr(loc, 'start', None), getattr(loc, 'end', None),
+                     getattr(loc, 'orientation', None)) for loc in anno.locations)
+    return part, tuple(ranges)
+
+
+def _drop_repeated_annotations(definition, existing: dict) -> None:
+    """Remove the annotations this run added that the design already had.
+
+    FlashText annotates the document as it came, so running it again, or on
+    a file whose parts are already annotated, would mark each part a second
+    time. ``existing`` is _annotation_signature of every annotation before the
+    run, by identity. A new annotation equal to one of them goes, with the
+    Component made for it; the part definition it copied in is the one the
+    earlier annotation uses, or is unused and harmless. Compared on what the
+    annotator wrote, so its coordinate rules (1-based ranges, two ranges
+    across a circular origin) need not be repeated here.
+    """
+    before = {sig for sig in existing.values() if sig is not None}
+    if not before:
+        return
+    for anno in list(definition.sequenceAnnotations):
+        if anno.identity in existing or _annotation_signature(definition, anno) not in before:
+            continue
+        component = anno.component
+        definition.sequenceAnnotations.remove(anno.identity)
+        try:
+            definition.components.remove(component)
+        except Exception:
+            pass
+
+
+class _OneTarget:
+    """The part of a target FeatureLibrary that FeatureAnnotatorBase.annotate
+    reads, narrowed to one target, so each design is annotated with its own
+    matches only."""
+
+    def __init__(self, target_library: FeatureLibrary, identity: str):
+        self._library = target_library
+        self.features = [f for f in target_library.features if f.identity == identity]
+
+    def get_document(self, identity):
+        return self._library.get_document(identity)
+
+    def get_document_index(self, identity):
+        return self._library.get_document_index(identity)
+
+
+class _SequenceDocument:
+    """What ProkkaAligner reads of a document -- sbol_sequence(doc), the first
+    definition's first Sequence -- holding one target's sequence, so Prokka
+    searches that target whichever definition comes first in the document."""
+
+    def __init__(self, nucleotides: str):
+        self.componentDefinitions = [SimpleNamespace(sequences=['target'])]
+        self._sequence = SimpleNamespace(elements=nucleotides)
+
+    def getSequence(self, uri):
+        return self._sequence
+
+
+def _target_matches(target_cd, target_seq: str, feature_library: StoreFeatureLibrary,
+                    algo_normalized: str, exact_match: bool, index_prefix: str,
+                    fasta_paths: Optional[List[str]], aligner_min_length: int,
+                    codon_matches: bool, include_hypothetical: bool,
+                    protein_exact_match: bool, is_circular: bool,
+                    dna_identity_threshold: float, apply_nms: bool,
+                    min_feature_length: int):
+    """(inline_matches, rc_matches) for one target sequence: the algorithm's,
+    the short-feature pass's and, with codon_matches, Prokka's."""
+    # Circular-target support (SYNBICT2 API): if the user marked the sequence
+    # circular OR the SBOL ComponentDefinition is typed SO_CIRCULAR, append a
+    # prefix the length of the longest feature so origin-spanning hits align
+    # as one contiguous block. After mapping, normalize_circular_matches drops
+    # duplicate hits in the overlap and rewrites end coords > target_length so
+    # the annotator emits a two-Range (wrap-around) SequenceAnnotation.
+    query_seq = target_seq
+    target_length = len(target_seq)
+    effective_is_circular = bool(is_circular or sbol2.SO_CIRCULAR in target_cd.types)
+    if effective_is_circular:
+        # Read from the store's metadata; .features would load every part.
+        max_feature_length = feature_library.max_feature_length()
+        overlap = max(0, min(max_feature_length - 1, target_length))
+        if overlap > 0:
+            query_seq = target_seq + target_seq[:overlap]
+        # Persist the topology on the doc so downstream annotators preserve it.
+        if sbol2.SO_CIRCULAR not in target_cd.types:
+            target_cd.types = target_cd.types + [sbol2.SO_CIRCULAR]
+        logger.info(f"Annotating {target_cd.displayId} as circular (origin overlap {overlap} bp)")
+
+    # step 4 — align query to temp directory (not index cache dir)
+    with tempfile.TemporaryDirectory(prefix="seqimprove_align_") as tmp_dir:
+        # Both mappers accept these -- SAMFeatureMapper gained them so the
+        # identity threshold and NMS behave the same on every aligner.
+        mapper_kwargs = {'pid_threshold': dna_identity_threshold,
+                         'apply_nms': apply_nms}
+        mapper = None
+        if algo_normalized == 'flashtext':
+            # No aligner and no index: a trie per library, built from that
+            # library's FASTA. It only matches exactly and its matches never
+            # overlap within a library, so the identity threshold and NMS
+            # don't apply.
+            inline_matches, rc_matches = _flashtext_matches(
+                fasta_paths, aligner_min_length, query_seq)
+        elif algo_normalized == 'bwa':
+            output_path = os.path.join(tmp_dir, 'aligned.sam')
+            BwaAligner(index_prefix).align(None, output_path, exact_match, query_seq=query_seq)
+            mapper = SAMFeatureMapper(output_path)
+        elif algo_normalized == 'minimap2':
+            output_path = os.path.join(tmp_dir, 'aligned.sam')
+            Minimap2Aligner(index_prefix).align(None, output_path, exact_match, query_seq=query_seq)
+            mapper = SAMFeatureMapper(output_path)
+        else:  # blastn
+            output_path = os.path.join(tmp_dir, 'aligned.txt')
+            BlastAligner(index_prefix).align(None, output_path, exact_match, query_seq=query_seq)
+            mapper = TableFeatureMapper(output_path)
+
+        if mapper is not None:
+            inline_matches, rc_matches = mapper.extract_matches(aligner_min_length, exact_match, **mapper_kwargs)
+        # temp files cleaned up automatically when TemporaryDirectory exits
+
+    # Exhaustive exact search for the short features the aligner cannot see.
+    # Always exact, in both orientations -- approximate matching of a <14 bp
+    # motif is not specific enough to be useful.
+    if min_feature_length <= SHORT_FEATURE_MAX_LENGTH:
+        short_matcher = ShortFeatureMatcher(feature_library,
+                                            min_length=min_feature_length,
+                                            max_length=SHORT_FEATURE_MAX_LENGTH)
+        short_inline, short_rc = short_matcher.extract_matches(query_seq)
+        inline_matches = inline_matches + short_inline
+        rc_matches = rc_matches + short_rc
+        logger.info("Short-feature pass (%s-%s bp) added %s inline / %s rc matches",
+                    min_feature_length, SHORT_FEATURE_MAX_LENGTH,
+                    len(short_inline), len(short_rc))
+
+    # Normalize origin-spanning hits back into the circular reference frame.
+    if effective_is_circular and query_seq is not target_seq:
+        from sequences_to_features.sequences_to_features import normalize_circular_matches
+        inline_matches = normalize_circular_matches(inline_matches, target_length)
+        rc_matches = normalize_circular_matches(rc_matches, target_length)
+
+    # step 4b — optional Prokka augmentation (codon-aware protein matching).
+    # Prokka uses the protein-level exact-match flag, not the DNA-level one.
+    if codon_matches:
+        prokka_mode = _prokka_mode_for(protein_exact_match, include_hypothetical)
+        prokka_inline, prokka_rc = _run_prokka(_SequenceDocument(target_seq),
+                                               protein_fasta_path(index_prefix),
+                                               feature_library.cds_id_map,
+                                               prokka_mode, min_feature_length)
+        prokka_mapper = ProkkaTableFeatureMapper()
+        inline_matches = prokka_mapper.extend_list(inline_matches, prokka_inline)
+        rc_matches = prokka_mapper.extend_list(rc_matches, prokka_rc)
+
+    return inline_matches, rc_matches
 
 def _prokka_mode_for(exact_match: bool, include_hypothetical: bool) -> str:
     """
@@ -897,7 +1052,10 @@ def annotate_sequence():
             return {"sbol": sbol_content, "error_message": f"No libraries could be loaded for {algorithm}. Selected: {part_library_file_names}, unresolved: {skipped}"}, status.HTTP_400_BAD_REQUEST
 
         if skipped:
-            logger.warning(f"Could not resolve libraries (skipping): {skipped}")
+            # Say so rather than annotating without them: a run that silently
+            # left out a library the user selected reads as "no matches there".
+            logger.error(f"Could not load libraries: {skipped}")
+            return {"sbol": sbol_content, "error_message": f"Could not load librar{'y' if len(skipped) == 1 else 'ies'}: {', '.join(skipped)}"}, status.HTTP_400_BAD_REQUEST
 
         # steps 3-5 — build the index, then align + annotate against it.
         # DNA aligner uses similar-DNA flag; Prokka uses similar-protein flag.
@@ -915,7 +1073,7 @@ def annotate_sequence():
         # window in which another request's create_index could rmtree this
         # directory between us obtaining the paths and starting to read them.
         with index_manager.pin_index(algorithm, library_paths):
-            index_prefix, fasta_path = index_manager.get_or_create_index(algorithm, library_paths)
+            index_prefix, _fasta_path = index_manager.get_or_create_index(algorithm, library_paths)
             # Parts come from the index's part store, not from the libraries
             # parsed into memory: only the parts this run's hits name are
             # loaded, into a working Document of this request's own. The store
@@ -925,7 +1083,8 @@ def annotate_sequence():
             try:
                 error_code, error_message, anno_lib_assoc = run_synbict_all(
                     sbol_content, StoreFeatureLibrary(store), dna_exact_match, algorithm,
-                    index_prefix, fasta_path=fasta_path,
+                    index_prefix,
+                    fasta_paths=flashtext_fasta_paths(index_prefix, len(library_paths)),
                     codon_matches=codon_matches, include_hypothetical=include_hypothetical,
                     protein_exact_match=protein_exact_match, is_circular=is_circular,
                     dna_identity_threshold=dna_identity_threshold, apply_nms=apply_nms,

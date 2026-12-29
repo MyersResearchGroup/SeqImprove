@@ -1229,6 +1229,199 @@ def test_algorithms_share_one_part_store():
         ws.close()
 
 
+def annotate_request(ws, sbol_text, libraries, algorithm="FlashText"):
+    """POST /api/annotateSequence to the app, served from this workspace's
+    caches. Returns (HTTP status, JSON body)."""
+    import app as A
+    A.library_cache, A.index_manager = ws.cache, ws.index
+    # setup() would open ./.cache and register the shipped libraries.
+    A.app._got_first_request = True
+    response = A.app.test_client().post("/api/annotateSequence", json={
+        "completeSbolContent": sbol_text, "partLibraries": libraries,
+        "cleanDocument": False, "algorithm": algorithm})
+    return response.status_code, response.get_json()
+
+
+def design_document(designs, existing_part=None, existing_range=(1, 10)):
+    """SBOL text with one ComponentDefinition per {name: sequence}. With
+    existing_part, the first design already has an annotation of that part
+    at existing_range, inline, as a file from SynBioHub does."""
+    doc = sbol2.Document()
+    for i, (name, elements) in enumerate(designs.items()):
+        cd = doc.componentDefinitions.create(name)
+        cd.types = [sbol2.BIOPAX_DNA]
+        seq = doc.sequences.create(name + "_seq")
+        seq.elements = elements
+        cd.sequences = [seq.identity]
+        if i == 0 and existing_part:
+            comp = cd.components.create("existing_comp")
+            comp.definition = existing_part
+            anno = cd.sequenceAnnotations.create("existing_anno")
+            anno.component = comp.identity
+            loc = anno.locations.createRange("existing_loc")
+            loc.start, loc.end = existing_range
+            loc.orientation = sbol2.SBOL_ORIENTATION_INLINE
+    return doc.writeString()
+
+
+def annotated_parts(sbol_text):
+    """{design displayId: sorted [(part name, start, end)]} of an annotated document."""
+    doc = sbol2.Document()
+    doc.readString(sbol_text)
+    referenced = {c.definition for cd in doc.componentDefinitions for c in cd.components}
+    designs = {}
+    for cd in doc.componentDefinitions:
+        if cd.identity in referenced:
+            continue
+        found = []
+        for anno in cd.sequenceAnnotations:
+            part = cd.components.get(anno.component).definition.split("/")[-2] \
+                if anno.component else None
+            for loc in anno.locations:
+                found.append((part, loc.start, loc.end))
+        designs[cd.displayId] = sorted(found, key=str)
+    return designs
+
+
+def test_flashtext_index_has_a_fasta_per_library():
+    """A FlashText index holds each library's FASTA on its own, so each can
+    have a trie of its own, and is incomplete without any of them."""
+    from sequences_to_features.FlashTextMatcher import read_fasta
+    ws = Workspace()
+    try:
+        lib_a = ws.loose_library("a", {"p": H.PARTS["promoter_region"]})
+        lib_b = ws.loose_library("b", {"t": H.PARTS["terminator_region"]})
+        libs = [lib_b, lib_a]
+        prefix, _fasta = ws.index.get_or_create_index("FlashText", libs)
+        fastas = LC.flashtext_fasta_paths(prefix, len(libs))
+        names = [{identity.split("/")[-2] for identity, _seq in read_fasta(f)} for f in fastas]
+        # In sorted library order, whatever order they were selected in.
+        assert names == [{"p"}, {"t"}], names
+        os.remove(fastas[1])
+        assert not ws.index.has_index("FlashText", libs), "index missing a library's FASTA counted"
+    finally:
+        ws.close()
+
+
+def test_flashtext_finds_overlapping_parts_of_different_libraries():
+    """FlashText resumes after the longest keyword at each position, so one
+    trie over both libraries would report only the first of two parts that
+    overlap. Each library's trie reports its own; a part in both libraries is
+    annotated once."""
+    ws = Workspace()
+    seq = H.test_part_sequence()
+    try:
+        shared = H.PARTS["terminator_region"]
+        lib_a = ws.loose_library("a", {"a": seq[0:60], "t": shared})
+        lib_b = ws.loose_library("b", {"b": seq[55:120], "t": shared})
+        code, body = annotate_request(ws, design_document({"target": seq}), [lib_a, lib_b])
+        assert code == 200, body
+        found = annotated_parts(body["annotations"][0][0])["target"]
+        assert [p for p, _s, _e in found] == ["a", "b", "t"], found
+    finally:
+        ws.close()
+
+
+def test_flashtext_keeps_the_document():
+    """FlashText annotates the document as it came: an annotation the file
+    already had is kept, and every design in it is annotated, not only the
+    first."""
+    ws = Workspace()
+    seq = H.test_part_sequence()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"],
+                                       "t": H.PARTS["terminator_region"]})
+        text = design_document({"target": seq, "second": seq[1590:1700]},
+                               existing_part="https://example.org/external/1")
+        code, body = annotate_request(ws, text, [lib])
+        assert code == 200, body
+        designs = annotated_parts(body["annotations"][0][0])
+        assert set(designs) == {"target", "second"}, designs
+        assert ("external", 1, 10) in designs["target"], designs["target"]
+        assert {p for p, _s, _e in designs["target"]} == {"external", "p", "t"}, designs["target"]
+        assert [p for p, _s, _e in designs["second"]] == ["t"], designs["second"]
+    finally:
+        ws.close()
+
+
+def test_flashtext_returns_a_document_with_no_sequence_unchanged():
+    """With nothing to annotate FlashText returns the document, not a 500."""
+    ws = Workspace()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        doc = sbol2.Document()
+        doc.componentDefinitions.create("no_sequence")
+        code, body = annotate_request(ws, doc.writeString(), [lib])
+        assert code == 200, body
+        assert annotated_parts(body["annotations"][0][0]) == {"no_sequence": []}
+    finally:
+        ws.close()
+
+
+def test_annotation_reports_a_library_it_cannot_load():
+    """Every algorithm must say a selected library could not be loaded, not
+    annotate without it."""
+    ws = Workspace()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        missing = os.path.join(ws.dir, "missing.xml")
+        for algorithm in ("FlashText", "BLASTN", "BWA", "Minimap2"):
+            code, body = annotate_request(ws, design_document({"target": H.test_part_sequence()}),
+                                          [lib, missing], algorithm=algorithm)
+            assert code == 400, (algorithm, code, body)
+            assert "missing.xml" in body["error_message"], (algorithm, body)
+    finally:
+        ws.close()
+
+
+def test_flashtext_does_not_annotate_a_part_twice():
+    """FlashText keeps the document's annotations, so running it on its own
+    output must not mark each part again, nor mark a part where the file
+    already has it."""
+    ws = Workspace()
+    seq = H.test_part_sequence()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"],
+                                       "t": H.PARTS["terminator_region"]})
+        code, body = annotate_request(ws, design_document({"target": seq}), [lib])
+        assert code == 200, body
+        first = body["annotations"][0][0]
+        once = annotated_parts(first)["target"]
+        assert [p for p, _s, _e in once] == ["p", "t"], once
+
+        code, body = annotate_request(ws, first, [lib])
+        assert code == 200, body
+        again = annotated_parts(body["annotations"][0][0])["target"]
+        assert again == once, again
+
+        # The file already has p where FlashText finds it, under Component
+        # and annotation identities of its own.
+        doc = sbol2.Document()
+        doc.readString(first)
+        target = doc.getComponentDefinition(
+            [cd.identity for cd in doc.componentDefinitions if cd.displayId == "target"][0])
+        p_identity = [c.definition for c in target.components if c.definition.split("/")[-2] == "p"][0]
+        text = design_document({"target": seq}, existing_part=p_identity, existing_range=(1, 60))
+        code, body = annotate_request(ws, text, [lib])
+        assert code == 200, body
+        found = annotated_parts(body["annotations"][0][0])["target"]
+        assert [p for p, _s, _e in found] == ["p", "t"], found
+    finally:
+        ws.close()
+
+
+def test_library_with_a_sequence_over_10_mb_is_usable():
+    """lxml refuses a text node over 10 MB unless told otherwise, and a long
+    sequence's elements are one. The import must keep such a library."""
+    ws = Workspace()
+    try:
+        text = H.library_text({"long": "acgt" * 2_700_000})
+        path = ws.cache.cache_remote_library_content(PUBLIC_URL, text)
+        assert path and os.path.isfile(path), "library with a long sequence was dropped"
+    finally:
+        ws.close()
+
+
 def main():
     pattern = sys.argv[1] if len(sys.argv) > 1 else ""
     tests = [(name, fn) for name, fn in sorted(globals().items())

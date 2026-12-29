@@ -106,18 +106,30 @@ METADATA_FILE = "cache_metadata.json"
 
 # An index directory holds, next to the aligner's own files, what SYNBICT's
 # part-store pipeline (-bi) writes from the same libraries in one pass:
-#   <prefix>.fasta          library DNA: the aligners' index source, Minimap2's
-#                           reference and FlashText's whole index
+#   <prefix>.fasta          library DNA: the aligners' index source and
+#                           Minimap2's reference
 #   <prefix>.parts.sqlite   the part store annotation reads parts from
 #   <prefix>_protein.fasta  Prokka's protein database; its CDS ids are the ones
 #                           the store maps back to parts
-# The names are SYNBICT's, so its aligners find them where they expect.
+# The names are SYNBICT's, so its aligners find them where they expect. A
+# FlashText index also holds one FASTA per library (flashtext_fasta_paths).
 def part_store_path(index_prefix: str) -> str:
     return index_prefix + ".parts.sqlite"
 
 
 def protein_fasta_path(index_prefix: str) -> str:
     return index_prefix + "_protein.fasta"
+
+
+def flashtext_fasta_paths(index_prefix: str, library_count: int) -> List[str]:
+    """A FlashText index's per-library FASTA files, in sorted library order.
+
+    FlashText reports only the longest keyword at each position, so one trie
+    over every library finds just one of two parts from different libraries
+    that overlap. A trie per library finds each library's own match, as
+    running FlashText once per library always did.
+    """
+    return [f"{index_prefix}.flashtext.{i}.fasta" for i in range(library_count)]
 
 
 def library_build_paths(index_prefix: str) -> List[str]:
@@ -445,7 +457,11 @@ class LibraryCache:
         with self._lock:
             checked = self._checked_files.get(abs_path) == stamp
         if not checked:
-            etree.parse(abs_path, etree.XMLParser(resolve_entities=False, no_network=True))
+            # huge_tree, as SYNBICT's own reader sets: without it lxml rejects
+            # a text node over 10 MB, which a long sequence's elements are, and
+            # the library would pass import only to be unusable afterwards.
+            etree.parse(abs_path, etree.XMLParser(resolve_entities=False, no_network=True,
+                                                  huge_tree=True))
             with self._lock:
                 self._checked_files[abs_path] = stamp
         self.get_library_hash(abs_path)
@@ -1153,8 +1169,8 @@ class IndexManager:
         'bwa': ['.amb', '.ann', '.bwt', '.pac', '.sa'],
         'minimap2': ['.mmi'],
         'blast': ['.nhr', '.nin', '.nsq'],  # only required files, .ndb/.not/.ntf/.nto are optional
-        # FlashText has no index file: its "index" is index.fasta alone, which
-        # has_index checks for every algorithm.
+        # FlashText has no index file: its "index" is one FASTA per library,
+        # which has_index checks for separately (flashtext_fasta_paths).
         'flashtext': [],
     }
 
@@ -1292,6 +1308,9 @@ class IndexManager:
             required += [Path(str(index_prefix) + ".fasta"),
                          Path(part_store_path(str(index_prefix))),
                          Path(protein_fasta_path(str(index_prefix)))]
+            if algo_lower == 'flashtext':
+                required += [Path(p) for p in
+                             flashtext_fasta_paths(str(index_prefix), len(library_paths))]
             for path in required:
                 if not path.exists():
                     # index is incomplete, remove metadata
@@ -1456,9 +1475,11 @@ class IndexManager:
                 }
                 tool_name = algo_map.get(algorithm.lower(), algorithm.lower())
                 # The slow part, deliberately outside self._lock. FlashText
-                # builds its trie from the FASTA at run time, so the FASTA
-                # written above is its whole index.
-                if tool_name != 'flashtext':
+                # builds its tries at run time, one per library, from the
+                # per-library FASTA files written here.
+                if tool_name == 'flashtext':
+                    self._build_flashtext_fastas(library_paths, staged_prefix, staged_fasta)
+                else:
                     FeatureExtractor.build_index(staged_fasta, staged_prefix, tool_name)
 
                 # Publish: evict if needed, then move the finished index in.
@@ -1491,6 +1512,34 @@ class IndexManager:
             finally:
                 if staging_dir is not None:
                     shutil.rmtree(str(staging_dir), ignore_errors=True)
+
+    @staticmethod
+    def _build_flashtext_fastas(library_paths: List[str], staged_prefix: str,
+                                staged_fasta: str) -> None:
+        """Write flashtext_fasta_paths: each library's DNA FASTA on its own.
+
+        One library's is the index FASTA itself, so it is linked. Otherwise
+        each library is streamed into a scratch part store just for its FASTA;
+        the store is deleted. Libraries are in the sorted order the index
+        FASTA and flashtext_fasta_paths use.
+        """
+        sources = sorted(os.path.abspath(p) for p in library_paths)
+        destinations = flashtext_fasta_paths(staged_prefix, len(sources))
+        if len(sources) == 1:
+            try:
+                os.link(staged_fasta, destinations[0])
+                return
+            except OSError:
+                pass
+        for source, destination in zip(sources, destinations):
+            scratch_store = destination + ".scratch.sqlite"
+            try:
+                PartStore.build([source], scratch_store, destination)
+            finally:
+                try:
+                    os.remove(scratch_store)
+                except OSError:
+                    pass
 
     def _link_library_build(self, library_hashes: List[str], index_key: str,
                             staged_prefix: str) -> bool:

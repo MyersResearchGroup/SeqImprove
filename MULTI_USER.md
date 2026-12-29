@@ -592,6 +592,34 @@ them until the last index using them is evicted, so eviction, pinning and the
 janitor are unchanged. With all four algorithms over the same selections the
 cache took 6.9 MB instead of 20 MB, and the second algorithm skips the build.
 
+FlashText keeps three things it did when it ran SYNBICT2's `FeatureAnnotater`
+once per library, which the move to one combined matcher had lost:
+
+- **A trie per library.** FlashText reports the longest keyword at each
+  position and resumes after it, so one trie over every library found only one
+  of two parts from different libraries that overlap. A FlashText index also
+  holds each library's FASTA on its own (`flashtext_fasta_paths`), and a run
+  matches against each library's trie; a part in two libraries is annotated
+  once. Over the ten shipped libraries on the test plasmid that adds five
+  `BBa_B0010` terminators nested in another library's `BBa_B0015`, and costs
+  0.4 s on the first run and 0.15 s on later ones.
+- **The document as it came.** FlashText does not run `clean_target_document`:
+  annotations the file already had are kept, and every design in it is
+  annotated with its own matches. The aligners still annotate the one design
+  that cleaning keeps. Unlike SYNBICT2, it does not mark a part where the
+  design already has that part annotated on the same strand and range
+  (`_drop_repeated_annotations`), so running it again on its own output adds
+  nothing. On the test plasmid with the ten shipped libraries that leaves the
+  file's 20 annotations and adds 5; without it all 25 matches would be added
+  on top of the 20.
+- **Errors.** A document with no sequence comes back unchanged instead of
+  failing with a 500.
+
+A selected library that cannot be loaded now fails the run with its name, for
+every algorithm. The aligners used to skip it with only a log line, so a run
+without it looked like a run that found nothing there; a document with no
+sequence fails them with a 400 that says so instead of a 500.
+
 ## Configuration reference
 
 Everything tunable, in one place. All are read at import time, so a change needs
@@ -605,7 +633,7 @@ a server restart.
 | `SEQIMPROVE_MAX_CACHED_PRIVATE` | 32 | parsed **private** libraries in RAM (likewise) | ~15–20× the XML |
 | `SEQIMPROVE_MAX_CACHED_PER_USER` | 8 | one account's share of the private pool | — |
 | `SEQIMPROVE_MAX_CACHED_SUBSETS` | 12 | merged libraries in RAM | ~0 (see below) |
-| `SEQIMPROVE_MAX_FLASHTEXT_MATCHERS` | 2 | FlashText keyword tries in RAM, one per library selection (replaced the FlashText dict and `SEQIMPROVE_MAX_REMOTE_LIBRARIES` when SYNBICT moved to `part-store`) | ~290 bytes per library base: ~81 MB for all ten shipped libraries; rebuilt in ~0.2 s |
+| `SEQIMPROVE_MAX_FLASHTEXT_MATCHERS` | 2 | FlashText keyword tries in RAM, one set per library selection, a trie per library in it (replaced the FlashText dict and `SEQIMPROVE_MAX_REMOTE_LIBRARIES` when SYNBICT moved to `part-store`) | ~290 bytes per library base: ~81 MB for all ten shipped libraries; rebuilt in ~0.2 s |
 | `SEQIMPROVE_CACHE_TTL_HOURS` | 72 | how long an unused **private** download or index survives (public and shipped ones are bounded by the caps instead) | — |
 | `SEQIMPROVE_JANITOR_INTERVAL_MINUTES` | 60 | how often the sweep runs | — |
 | `SEQIMPROVE_REMOTE_FRESHNESS_MINUTES` | 5 | how long a cached copy is reused before re-checking SynBioHub | one request |
