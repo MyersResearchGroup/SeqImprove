@@ -4,3 +4,5 @@ node_modules
 **/dist
 dist
 .vscode
+.cache
+**/__pycache__

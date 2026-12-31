@@ -100,6 +100,45 @@ def stub_synbiohub(body_holder):
     return body_holder
 
 
+class stub_index_build:
+    """Replace the part store build and the index tool with fakes that only
+    write the files has_index looks for, optionally slowly.
+
+    For tests about the IndexManager's locking and eviction, which should not
+    depend on bwa/makeblastdb being installed or on how long they take.
+    """
+
+    def __init__(self, delay=0.0):
+        self.delay = delay
+
+    def __enter__(self):
+        self.saved = (LC.PartStore, LC.FeatureExtractor)
+        delay = self.delay
+
+        class FakePartStore:
+            @staticmethod
+            def build(sources, path, fasta_path=None, protein_fasta_path=None):
+                for out, text in ((path, "store"), (fasta_path, ">x\nACGT\n"),
+                                  (protein_fasta_path, ">CDS_000001\nM\n")):
+                    with open(out, "w") as f:
+                        f.write(text)
+
+        class FakeExtractor:
+            @staticmethod
+            def build_index(fasta, prefix, tool):
+                time.sleep(delay)
+                for ext in LC.IndexManager.INDEX_FILES.get("blast", [".nhr"]):
+                    with open(prefix + ext, "w") as f:
+                        f.write("idx")
+
+        LC.PartStore, LC.FeatureExtractor = FakePartStore, FakeExtractor
+        return self
+
+    def __exit__(self, *exc):
+        LC.PartStore, LC.FeatureExtractor = self.saved
+        return False
+
+
 # ---------------------------------------------------------------- req 4:更新
 
 def test_update_local_library_is_seen():
@@ -328,22 +367,7 @@ def test_tenancy_partition_path_is_filesystem_safe():
 def test_concurrency_distinct_indexes_build_in_parallel():
     """Different indexes must not queue behind each other."""
     ws = Workspace(max_indexes=50)
-    original = LC.FeatureExtractor
-
-    class SlowExtractor:
-        def __init__(self, docs):
-            pass
-
-        def write_fasta(self, path):
-            open(path, "w").write(">x\nACGT\n")
-
-        def build_index(self, fasta, prefix, tool):
-            time.sleep(0.4)
-            for ext in LC.IndexManager.INDEX_FILES.get("blast", [".nhr"]):
-                open(prefix + ext, "w").write("idx")
-
-    LC.FeatureExtractor = SlowExtractor
-    ws.cache.get_documents_for_libraries = lambda paths: [None]
+    stub = stub_index_build(delay=0.4).__enter__()
     try:
         libs = [ws.loose_library(f"l{i}", {f"p{i}": H.PARTS["promoter_region"]})
                 for i in range(4)]
@@ -366,7 +390,7 @@ def test_concurrency_distinct_indexes_build_in_parallel():
         assert elapsed < 1.5, f"took {elapsed:.2f}s -- builds serialised"
         assert len(ws.index._metadata.indexes) == 5, ws.index._metadata.indexes
     finally:
-        LC.FeatureExtractor = original
+        stub.__exit__()
         ws.close()
 
 
@@ -424,7 +448,12 @@ def test_concurrency_single_lock():
 
 
 def test_capacity_shipped_libraries_are_never_evicted():
-    """assets/ libraries stay resident however many imports arrive."""
+    """assets/ libraries, once parsed, stay resident however many imports arrive.
+
+    Registering them parses nothing (annotation reads the part store), so the
+    test parses them itself; what it checks is that protection still holds
+    for anything that does.
+    """
     ws = Workspace()
     # These fixtures are loose files, not under remote/u/, so they land in the
     # public pool -- that is the cap to squeeze for this test.
@@ -435,6 +464,8 @@ def test_capacity_shipped_libraries_are_never_evicted():
             ws.local_library(f"L{i}", {f"L{i}": H.PARTS["promoter_region"]})
         ws.cache.preload_libraries(ws.assets)
         shipped = list(ws.cache._library_name_map.values())
+        for path in shipped:
+            ws.cache.get_feature_library(path)
 
         for i in range(10):
             path = ws.loose_library(f"imported{i}", {f"i{i}": H.PARTS["terminator_region"]})
@@ -508,7 +539,7 @@ def test_cleanup_removes_index_with_its_library():
         now = time.time()
         ws.index._metadata.indexes[key] = LC.IndexInfo(
             "blastn", [ws.cache.get_library_hash(path)], key,
-            str(index_dir / "index"), str(index_dir / "library.fasta"), now, now, [path])
+            str(index_dir / "index"), str(index_dir / "index.fasta"), now, now, [path])
         ws.index._access_order[key] = now
 
         ws.cache._metadata.libraries[os.path.abspath(path)].last_accessed = now - 1000 * 3600
@@ -537,7 +568,7 @@ def test_cleanup_ages_out_only_private_indexes():
                 (index_dir / f"index{ext}").write_text("x")
             ws.index._metadata.indexes[key] = LC.IndexInfo(
                 "blastn", [ws.cache.get_library_hash(path)], key,
-                str(index_dir / "index"), str(index_dir / "library.fasta"),
+                str(index_dir / "index"), str(index_dir / "index.fasta"),
                 stale, stale, [path])
             ws.index._access_order[key] = stale
             return index_dir
@@ -777,7 +808,7 @@ def test_update_retires_the_superseded_index():
         now = time.time()
         ws.index._metadata.indexes[key] = LC.IndexInfo(
             "blastn", [ws.cache.get_library_hash(lib)], key,
-            str(index_dir / "index"), str(index_dir / "library.fasta"), now, now, [lib])
+            str(index_dir / "index"), str(index_dir / "index.fasta"), now, now, [lib])
         ws.index._access_order[key] = now
 
         H.write_library(lib, {"p1": H.PARTS["promoter_region"],
@@ -1043,21 +1074,7 @@ def test_concurrency_index_is_pinned_before_it_is_built():
     and lands on the same key the build will use.
     """
     ws = Workspace(max_indexes=1)
-    original = LC.FeatureExtractor
-
-    class StubExtractor:
-        def __init__(self, docs):
-            pass
-
-        def write_fasta(self, path):
-            open(path, "w").write(">x\nACGT\n")
-
-        def build_index(self, fasta, prefix, tool):
-            for ext in LC.IndexManager.INDEX_FILES.get("blast", [".nhr"]):
-                open(prefix + ext, "w").write("idx")
-
-    LC.FeatureExtractor = StubExtractor
-    ws.cache.get_documents_for_libraries = lambda paths: [None]
+    stub = stub_index_build().__enter__()
     try:
         lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
         other = ws.loose_library("other", {"q": H.PARTS["cds_region"]})
@@ -1075,7 +1092,350 @@ def test_concurrency_index_is_pinned_before_it_is_built():
 
         assert not ws.index._pinned.get(key), "pin outlived the block"
     finally:
-        LC.FeatureExtractor = original
+        stub.__exit__()
+        ws.close()
+
+
+def test_flashtext_index_is_the_library_fasta():
+    """FlashText's index is the library FASTA alone, with no index tool run.
+
+    part-store's FlashText builds its trie from the FASTA at run time, so the
+    IndexManager must not shell out to bwa/makeblastdb for it, must count the
+    FASTA as a complete index, and must hand back a FASTA the matcher finds
+    the library's parts in.
+    """
+    from sequences_to_features.FlashTextMatcher import FlashTextMatcher
+    ws = Workspace()
+    # From __dict__, so a staticmethod is restored as one.
+    original = LC.FeatureExtractor.__dict__["build_index"]
+
+    def no_index_tool(*args, **kwargs):
+        raise AssertionError("FlashText ran an index tool")
+
+    LC.FeatureExtractor.build_index = staticmethod(no_index_tool)
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        prefix, fasta = ws.index.get_or_create_index("FlashText", [lib])
+        assert os.path.isfile(fasta), "no library FASTA was written"
+        assert ws.index.has_index("FlashText", [lib]), "FASTA alone not counted as an index"
+
+        inline, rc = FlashTextMatcher(fasta, 14).extract_matches(H.test_part_sequence())
+        found = {f.identity.split("/")[-2] for features, _s, _e in inline + rc for f in features}
+        assert found == {"p"}, f"matcher found {found} in the FASTA"
+
+        os.remove(fasta)
+        assert not ws.index.has_index("FlashText", [lib]), "index without its FASTA counted as valid"
+    finally:
+        LC.FeatureExtractor.build_index = original
+        ws.close()
+
+
+def test_part_store_annotation_parses_no_library():
+    """Registering, importing, indexing and reading parts must not build a
+    pySBOL2 Document for any library.
+
+    That is the whole memory saving of the part store: a parsed library costs
+    ~18x its XML, while an index build streams the XML and a run loads only
+    the parts its hits name.
+    """
+    from sequences_to_features.PartStore import PartStore, StoreFeatureLibrary
+    ws = Workspace()
+    stub_synbiohub({"body": "", "calls": 0})
+    try:
+        shipped = ws.local_library("shipped", {"p": H.PARTS["promoter_region"]})
+        ws.cache.preload_libraries(ws.assets)
+        imported = ws.cache.cache_remote_library_content(
+            PUBLIC_URL, H.library_text({"t": H.PARTS["terminator_region"]}),
+            principal="u_alice")
+        libs = [os.path.abspath(shipped), imported]
+
+        prefix, fasta = ws.index.get_or_create_index("FlashText", libs)
+        store = PartStore(LC.part_store_path(prefix))
+        try:
+            parts = StoreFeatureLibrary(store)
+            features = {f.identity.split("/")[-2]: f for f in parts.features}
+            assert set(features) == {"p", "t"}, sorted(features)
+            assert parts.max_feature_length() == max(len(f.nucleotides) for f in features.values())
+            hit = parts.get_definition(features["p"].identity)
+            assert hit is not None and hit.displayId == "p"
+        finally:
+            store.close()
+
+        assert os.path.isfile(LC.protein_fasta_path(prefix)), "no protein FASTA for Prokka"
+        assert not ws.cache._documents, \
+            f"parsed into memory: {[os.path.basename(p) for p in ws.cache._documents]}"
+        assert not ws.cache._feature_libraries and not ws.cache._subset_feature_libraries
+    finally:
+        ws.close()
+
+
+def test_index_without_its_part_store_is_rebuilt():
+    """An index directory written before the part store (or with it deleted)
+    must not count as an index: annotation would fail to open the store."""
+    ws = Workspace()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        with stub_index_build():
+            prefix, _fasta = ws.index.get_or_create_index("blastn", [lib])
+            assert ws.index.has_index("blastn", [lib])
+            os.remove(LC.part_store_path(prefix))
+            assert not ws.index.has_index("blastn", [lib]), "index without a part store counted"
+            ws.index.get_or_create_index("blastn", [lib])
+            assert os.path.isfile(LC.part_store_path(prefix)), "rebuild wrote no part store"
+    finally:
+        ws.close()
+
+
+def test_algorithms_share_one_part_store():
+    """Indexes over the same libraries share their FASTA files and part store.
+
+    They depend only on the libraries, so a second algorithm's index must link
+    the first one's in instead of building them again, and evicting the first
+    must leave the second whole.
+    """
+    from sequences_to_features.PartStore import PartStore
+    ws = Workspace()
+    saved = (LC.PartStore, LC.FeatureExtractor)
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        first, _ = ws.index.get_or_create_index("FlashText", [lib])
+
+        class NoBuild:
+            @staticmethod
+            def build(*args, **kwargs):
+                raise AssertionError("rebuilt the part store instead of sharing it")
+
+        class FakeBwa:
+            @staticmethod
+            def build_index(fasta, prefix, tool):
+                for ext in LC.IndexManager.INDEX_FILES["bwa"]:
+                    with open(prefix + ext, "w") as f:
+                        f.write("idx")
+
+        LC.PartStore, LC.FeatureExtractor = NoBuild, FakeBwa
+        second, _ = ws.index.get_or_create_index("bwa", [lib])
+        LC.PartStore, LC.FeatureExtractor = saved
+
+        assert first != second
+        for a, b in zip(LC.library_build_paths(first), LC.library_build_paths(second)):
+            assert os.stat(a).st_ino == os.stat(b).st_ino, f"{os.path.basename(b)} is a copy"
+
+        ws.index._remove_index(ws.index._compute_index_key("FlashText", [lib]))
+        assert ws.index.has_index("bwa", [lib]), "evicting one index broke the other"
+        store = PartStore(LC.part_store_path(second))
+        store.close()
+    finally:
+        LC.PartStore, LC.FeatureExtractor = saved
+        ws.close()
+
+
+def annotate_request(ws, sbol_text, libraries, algorithm="FlashText"):
+    """POST /api/annotateSequence to the app, served from this workspace's
+    caches. Returns (HTTP status, JSON body)."""
+    import app as A
+    A.library_cache, A.index_manager = ws.cache, ws.index
+    # setup() would open ./.cache and register the shipped libraries.
+    A.app._got_first_request = True
+    response = A.app.test_client().post("/api/annotateSequence", json={
+        "completeSbolContent": sbol_text, "partLibraries": libraries,
+        "cleanDocument": False, "algorithm": algorithm})
+    return response.status_code, response.get_json()
+
+
+def design_document(designs, existing_part=None, existing_range=(1, 10)):
+    """SBOL text with one ComponentDefinition per {name: sequence}. With
+    existing_part, the first design already has an annotation of that part
+    at existing_range, inline, as a file from SynBioHub does."""
+    doc = sbol2.Document()
+    for i, (name, elements) in enumerate(designs.items()):
+        cd = doc.componentDefinitions.create(name)
+        cd.types = [sbol2.BIOPAX_DNA]
+        seq = doc.sequences.create(name + "_seq")
+        seq.elements = elements
+        cd.sequences = [seq.identity]
+        if i == 0 and existing_part:
+            comp = cd.components.create("existing_comp")
+            comp.definition = existing_part
+            anno = cd.sequenceAnnotations.create("existing_anno")
+            anno.component = comp.identity
+            loc = anno.locations.createRange("existing_loc")
+            loc.start, loc.end = existing_range
+            loc.orientation = sbol2.SBOL_ORIENTATION_INLINE
+    return doc.writeString()
+
+
+def annotated_parts(sbol_text):
+    """{design displayId: sorted [(part name, start, end)]} of an annotated document."""
+    doc = sbol2.Document()
+    doc.readString(sbol_text)
+    referenced = {c.definition for cd in doc.componentDefinitions for c in cd.components}
+    designs = {}
+    for cd in doc.componentDefinitions:
+        if cd.identity in referenced:
+            continue
+        found = []
+        for anno in cd.sequenceAnnotations:
+            part = cd.components.get(anno.component).definition.split("/")[-2] \
+                if anno.component else None
+            for loc in anno.locations:
+                found.append((part, loc.start, loc.end))
+        designs[cd.displayId] = sorted(found, key=str)
+    return designs
+
+
+def test_flashtext_index_has_a_fasta_per_library():
+    """A FlashText index holds each library's FASTA on its own, so each can
+    have a trie of its own, and is incomplete without any of them."""
+    from sequences_to_features.FlashTextMatcher import read_fasta
+    ws = Workspace()
+    try:
+        lib_a = ws.loose_library("a", {"p": H.PARTS["promoter_region"]})
+        lib_b = ws.loose_library("b", {"t": H.PARTS["terminator_region"]})
+        libs = [lib_b, lib_a]
+        prefix, _fasta = ws.index.get_or_create_index("FlashText", libs)
+        fastas = LC.flashtext_fasta_paths(prefix, len(libs))
+        names = [{identity.split("/")[-2] for identity, _seq in read_fasta(f)} for f in fastas]
+        # In sorted library order, whatever order they were selected in.
+        assert names == [{"p"}, {"t"}], names
+        os.remove(fastas[1])
+        assert not ws.index.has_index("FlashText", libs), "index missing a library's FASTA counted"
+    finally:
+        ws.close()
+
+
+def test_flashtext_finds_overlapping_parts_of_different_libraries():
+    """FlashText resumes after the longest keyword at each position, so one
+    trie over both libraries would report only the first of two parts that
+    overlap. Each library's trie reports its own; a part in both libraries is
+    annotated once."""
+    ws = Workspace()
+    seq = H.test_part_sequence()
+    try:
+        shared = H.PARTS["terminator_region"]
+        lib_a = ws.loose_library("a", {"a": seq[0:60], "t": shared})
+        lib_b = ws.loose_library("b", {"b": seq[55:120], "t": shared})
+        code, body = annotate_request(ws, design_document({"target": seq}), [lib_a, lib_b])
+        assert code == 200, body
+        found = annotated_parts(body["annotations"][0][0])["target"]
+        assert [p for p, _s, _e in found] == ["a", "b", "t"], found
+    finally:
+        ws.close()
+
+
+def test_flashtext_keeps_the_document():
+    """FlashText annotates the document as it came: an annotation the file
+    already had is kept, and every design in it is annotated, not only the
+    first."""
+    ws = Workspace()
+    seq = H.test_part_sequence()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"],
+                                       "t": H.PARTS["terminator_region"]})
+        text = design_document({"target": seq, "second": seq[1590:1700]},
+                               existing_part="https://example.org/external/1")
+        code, body = annotate_request(ws, text, [lib])
+        assert code == 200, body
+        designs = annotated_parts(body["annotations"][0][0])
+        assert set(designs) == {"target", "second"}, designs
+        assert ("external", 1, 10) in designs["target"], designs["target"]
+        assert {p for p, _s, _e in designs["target"]} == {"external", "p", "t"}, designs["target"]
+        assert [p for p, _s, _e in designs["second"]] == ["t"], designs["second"]
+    finally:
+        ws.close()
+
+
+def test_flashtext_annotates_a_design_named_like_a_variant():
+    """A design whose name ends in _v and a number is still annotated:
+    only what the document references marks a part, not its name."""
+    ws = Workspace()
+    seq = H.test_part_sequence()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"],
+                                       "t": H.PARTS["terminator_region"]})
+        text = design_document({"target_v2": seq})
+        code, body = annotate_request(ws, text, [lib])
+        assert code == 200, body
+        designs = annotated_parts(body["annotations"][0][0])
+        assert {p for p, _s, _e in designs["target_v2"]} == {"p", "t"}, designs
+    finally:
+        ws.close()
+
+
+def test_flashtext_returns_a_document_with_no_sequence_unchanged():
+    """With nothing to annotate FlashText returns the document, not a 500."""
+    ws = Workspace()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        doc = sbol2.Document()
+        doc.componentDefinitions.create("no_sequence")
+        code, body = annotate_request(ws, doc.writeString(), [lib])
+        assert code == 200, body
+        assert annotated_parts(body["annotations"][0][0]) == {"no_sequence": []}
+    finally:
+        ws.close()
+
+
+def test_annotation_reports_a_library_it_cannot_load():
+    """Every algorithm must say a selected library could not be loaded, not
+    annotate without it."""
+    ws = Workspace()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"]})
+        missing = os.path.join(ws.dir, "missing.xml")
+        for algorithm in ("FlashText", "BLASTN", "BWA", "Minimap2"):
+            code, body = annotate_request(ws, design_document({"target": H.test_part_sequence()}),
+                                          [lib, missing], algorithm=algorithm)
+            assert code == 400, (algorithm, code, body)
+            assert "missing.xml" in body["error_message"], (algorithm, body)
+    finally:
+        ws.close()
+
+
+def test_flashtext_does_not_annotate_a_part_twice():
+    """FlashText keeps the document's annotations, so running it on its own
+    output must not mark each part again, nor mark a part where the file
+    already has it."""
+    ws = Workspace()
+    seq = H.test_part_sequence()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"],
+                                       "t": H.PARTS["terminator_region"]})
+        code, body = annotate_request(ws, design_document({"target": seq}), [lib])
+        assert code == 200, body
+        first = body["annotations"][0][0]
+        once = annotated_parts(first)["target"]
+        assert [p for p, _s, _e in once] == ["p", "t"], once
+
+        code, body = annotate_request(ws, first, [lib])
+        assert code == 200, body
+        again = annotated_parts(body["annotations"][0][0])["target"]
+        assert again == once, again
+
+        # The file already has p where FlashText finds it, under Component
+        # and annotation identities of its own.
+        doc = sbol2.Document()
+        doc.readString(first)
+        target = doc.getComponentDefinition(
+            [cd.identity for cd in doc.componentDefinitions if cd.displayId == "target"][0])
+        p_identity = [c.definition for c in target.components if c.definition.split("/")[-2] == "p"][0]
+        text = design_document({"target": seq}, existing_part=p_identity, existing_range=(1, 60))
+        code, body = annotate_request(ws, text, [lib])
+        assert code == 200, body
+        found = annotated_parts(body["annotations"][0][0])["target"]
+        assert [p for p, _s, _e in found] == ["p", "t"], found
+    finally:
+        ws.close()
+
+
+def test_library_with_a_sequence_over_10_mb_is_usable():
+    """lxml refuses a text node over 10 MB unless told otherwise, and a long
+    sequence's elements are one. The import must keep such a library."""
+    ws = Workspace()
+    try:
+        text = H.library_text({"long": "acgt" * 2_700_000})
+        path = ws.cache.cache_remote_library_content(PUBLIC_URL, text)
+        assert path and os.path.isfile(path), "library with a long sequence was dropped"
+    finally:
         ws.close()
 
 

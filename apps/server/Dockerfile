@@ -16,13 +16,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 
 # --- SYNBICT install via conda env ---
-# Clone the SYNBICT2 branch which has the new aligners (Prokka/Minimap2/Blast/MmSeq/VSearch)
-# and the updated environment.yml.
-# The ADD line below busts Docker's layer cache whenever SYNBICT2's HEAD SHA
-# changes upstream — without it, `docker build` reuses the cached `git clone`
-# layer and silently skips new commits.
-ADD https://api.github.com/repos/SD2E/SYNBICT/commits/SYNBICT2 /tmp/synbict-commit.json
-RUN git clone -b SYNBICT2 https://github.com/SD2E/SYNBICT /SYNBICT
+# Clone the part-store branch: SYNBICT 2.0's aligners (Prokka/Minimap2/Blast/MmSeq/VSearch)
+# plus the on-disk part store, and its environment.yml.
+# ADD of a git URL makes BuildKit resolve part-store's HEAD over git and key the
+# layer on that commit, so a new upstream commit busts the cache and an
+# unchanged one reuses it. It replaces fetching the commit from
+# api.github.com, which CI runners hit unauthenticated from shared IPs and
+# which then fails the build with 403 once the 60-requests/hour limit is used.
+ADD https://github.com/SD2E/SYNBICT.git#part-store /SYNBICT
 WORKDIR /SYNBICT
 
 # Create the conda env defined in SYNBICT/environment.yml (name: synbict_conda, python 3.11)

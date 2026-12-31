@@ -62,7 +62,7 @@ ENV SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 # ==========================================
 # Install SYNBICT
 # ==========================================
-RUN git clone -b SYNBICT2 \
+RUN git clone -b part-store \
     https://github.com/SD2E/SYNBICT /SYNBICT
 
 WORKDIR /SYNBICT
