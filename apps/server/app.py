@@ -505,16 +505,16 @@ def _annotation_targets(doc: sbol2.Document) -> list:
     """The designs FlashText annotates: every ComponentDefinition with a
     sequence that no other one in the document uses as a part.
 
-    A part an earlier run copied into the document is the definition of one
-    of the design's Components, so it is not a target; nor is a _vN variant
-    SYNBICT made of one.
+    A part an earlier run copied into the document, a _vN variant SYNBICT
+    made of one included, is the definition of one of the design's
+    Components, so it is not a target. The name is not checked: a design
+    called, say, gate_v2 is a design like any other.
     """
     referenced = {comp.definition
                   for comp_def in doc.componentDefinitions
                   for comp in comp_def.components}
     return [comp_def for comp_def in doc.componentDefinitions
             if comp_def.identity not in referenced
-            and not re.search(r'_v\d+', comp_def.displayId)
             and _target_sequence(doc, comp_def)]
 
 

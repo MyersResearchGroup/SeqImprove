@@ -1344,6 +1344,23 @@ def test_flashtext_keeps_the_document():
         ws.close()
 
 
+def test_flashtext_annotates_a_design_named_like_a_variant():
+    """A design whose name ends in _v and a number is still annotated:
+    only what the document references marks a part, not its name."""
+    ws = Workspace()
+    seq = H.test_part_sequence()
+    try:
+        lib = ws.loose_library("lib", {"p": H.PARTS["promoter_region"],
+                                       "t": H.PARTS["terminator_region"]})
+        text = design_document({"target_v2": seq})
+        code, body = annotate_request(ws, text, [lib])
+        assert code == 200, body
+        designs = annotated_parts(body["annotations"][0][0])
+        assert {p for p, _s, _e in designs["target_v2"]} == {"p", "t"}, designs
+    finally:
+        ws.close()
+
+
 def test_flashtext_returns_a_document_with_no_sequence_unchanged():
     """With nothing to annotate FlashText returns the document, not a 500."""
     ws = Workspace()
